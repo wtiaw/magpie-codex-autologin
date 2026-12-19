@@ -13,6 +13,7 @@
 ## 特性
 
 - **单文件桌面 GUI**：Windows 原生窗口（WinForms + WebView2），内嵌 Node 运行时、Playwright 依赖与 .NET 运行时，下载一个 exe 即可运行。
+- **显示账号到期时间**：自动从 magpie 保存的登录令牌（JWT）解析 ChatGPT 订阅有效期 `chatgpt_subscription_active_until`，在账号卡片显示「到期 YYYY-MM-DD」（7 天内到期变橙色、已过期变红色），CLI `list` 也会显示「到期」列。
 - **完全不显示浏览器窗口**：默认通过 Playwright 驱动无头 Chrome（真实 UA + 基础反检测初始化脚本以通过 Cloudflare），不弹出窗口、不显示任务栏图标，也不控制系统鼠标。
 - **不弹默认浏览器**：`magpie accounts add codex` 默认会用 `BROWSER`/系统默认浏览器打开登录页；工具把它重定向到一个静默占位程序，登录页只在屏幕外的自动化 Chrome 中打开。
 - **自动捕获回调**：在浏览器发起 `http://localhost:1455/auth/callback?code=...` 请求时直接截获完整地址并自动回填给 magpie CLI，无需手动复制粘贴（规避 Windows 1455 端口被 Hyper-V/WSL/Docker 保留的问题）。
@@ -216,6 +217,7 @@ magpie-codex-autologin/
 - **要求短信验证但超时**：确认旧凭据里的接码链接可访问且已收到短信，可在 `config.json` 调大 `smsTimeoutSec`。
 - **提示账号已存在 / 保存失败**：邮箱不区分大小写且不可重复；添加账号时密码和 2FA 为必填。
 - **移除账号后 magpie 里还在**：移除只影响本工具的自动重登配置，不会操作 magpie 已登录账号；如需删除请在 magpie 中操作。
+- **到期时间显示「未知」**：说明 magpie 登录记录里没有该账号的令牌/订阅字段；在 magpie 中完成一次登录并刷新状态后即可显示。
 - **exe 体积为什么约 100MB？**：内嵌了 Node 运行时、Playwright 依赖和自包含 .NET 运行时，换取无需安装任何运行库。
 - **WebView2 缺失**：Windows 11 一般自带；若提示缺失请安装 Microsoft Edge WebView2 Runtime。
 - **计划任务自动重登（源码版）**：可定时执行 `node <项目路径>\autologin.mjs login expired`，建议勾选「只在用户登录时运行」。

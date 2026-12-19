@@ -34,6 +34,12 @@
     return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   }
 
+  function fmtDateOnly(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
   function windowName(name) {
     return String(name || '')
       .replace(/hours?/gi, '小时')
@@ -109,6 +115,17 @@
         ? '<span class="badge badge-blue">2FA</span>'
         : '<span class="badge badge-line">无 2FA</span>';
     const planBadge = acc.plan ? `<span class="badge badge-orange">${escapeHtml(acc.plan)}</span>` : '';
+    let expiryBadge = '<span class="badge badge-line">到期 未知</span>';
+    const subTime = acc.subscriptionUntil ? Date.parse(acc.subscriptionUntil) : NaN;
+    if (!Number.isNaN(subTime)) {
+      const subDate = new Date(subTime);
+      const daysLeft = Math.ceil((subTime - Date.now()) / 86400000);
+      const dateText = fmtDateOnly(acc.subscriptionUntil);
+      const label = daysLeft < 0 ? `已到期 ${dateText}` : `到期 ${dateText}`;
+      const cls = daysLeft < 0 ? 'badge-red' : daysLeft <= 7 ? 'badge-orange' : 'badge-line';
+      const tip = `账号订阅有效期至 ${subDate.toLocaleString('zh-CN', { hour12: false })}（剩余 ${daysLeft} 天）`;
+      expiryBadge = `<span class="badge ${cls}" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+    }
     const msg = acc.message
       ? `<div class="acc-message ${acc.status === 'expired' ? 'bad' : ''}" title="${escapeHtml(acc.message)}">${escapeHtml(acc.message)}</div>`
       : '';
@@ -122,6 +139,7 @@
           <div class="acc-meta">
             ${planBadge}
             ${totpBadge}
+            ${expiryBadge}
           </div>
         </div>
         <div class="acc-status">

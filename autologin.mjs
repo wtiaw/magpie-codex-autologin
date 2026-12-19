@@ -126,8 +126,15 @@ async function listAccounts(cfg, runCheck) {
   });
   console.log('');
   const emailWidth = Math.min(40, Math.max(12, ...accounts.map((a) => dispWidth(a.email))) + 2);
-  console.log(padDisplay('账号', emailWidth) + padDisplay('状态', 14) + padDisplay('2FA', 12) + padDisplay('套餐', 8) + '配额');
-  console.log('-'.repeat(Math.max(70, emailWidth + 58)));
+  console.log(
+    padDisplay('账号', emailWidth) +
+      padDisplay('状态', 14) +
+      padDisplay('2FA', 12) +
+      padDisplay('到期', 12) +
+      padDisplay('套餐', 8) +
+      '配额',
+  );
+  console.log('-'.repeat(Math.max(82, emailWidth + 70)));
   for (const a of accounts) {
     const statusPad = a.status === 'ok' ? '正常' : a.status === 'expired' ? '登录已失效' : a.status === 'not_added' ? '未添加' : '未知';
     const statusCode =
@@ -143,10 +150,21 @@ async function listAccounts(cfg, runCheck) {
     const quota = (a.windows || [])
       .map((w) => `${String(w.name).replace(' hours', 'h').replace(' days', 'd')} 剩余${w.remaining}%`)
       .join(' | ');
+    let expiryText;
+    const subTime = a.subscriptionUntil ? Date.parse(a.subscriptionUntil) : NaN;
+    if (!Number.isNaN(subTime)) {
+      const d = new Date(subTime);
+      const dateText = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      const daysLeft = Math.ceil((subTime - Date.now()) / 86400000);
+      expiryText = color(daysLeft < 0 ? '31' : daysLeft <= 7 ? '33' : '37', padDisplay(dateText, 12));
+    } else {
+      expiryText = color('90', padDisplay('-', 12));
+    }
     console.log(
       padDisplay(a.email, emailWidth) +
         statusText +
         padDisplay(totp, 12) +
+        expiryText +
         padDisplay(String(a.plan || '-'), 8) +
         quota,
     );

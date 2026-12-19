@@ -139,6 +139,33 @@ export async function getAccountsJson(cfg) {
   return [];
 }
 
+export function decodeJwtPayload(token) {
+  try {
+    const part = String(token || '').split('.')[1];
+    if (!part) return null;
+    return JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function subscriptionInfoFromLogin(entry) {
+  const tokens = (entry && entry.auth && entry.auth.tokens) || {};
+  for (const key of ['id_token', 'access_token']) {
+    const payload = decodeJwtPayload(tokens[key]);
+    const auth = payload && payload['https://api.openai.com/auth'];
+    if (auth && auth.chatgpt_subscription_active_until) {
+      return {
+        until: String(auth.chatgpt_subscription_active_until),
+        start: String(auth.chatgpt_subscription_active_start || ''),
+        planType: String(auth.chatgpt_plan_type || ''),
+        lastChecked: String(auth.chatgpt_subscription_last_checked || ''),
+      };
+    }
+  }
+  return null;
+}
+
 export function buildStatuses({ credentials, logins, alerts, refreshFailed = new Map(), cliAccounts = [] }) {
   const loginMap = new Map();
   for (const e of logins) {
@@ -152,6 +179,7 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
     const emailLower = acc.emailLower;
     const entry = loginMap.get(emailLower);
     const cli = cliMap.get(emailLower);
+    const subscription = entry ? subscriptionInfoFromLogin(entry) : null;
     let status = 'ok';
     let message = '';
     if (!entry) {
@@ -177,6 +205,9 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
       seen: entry?.seen || '',
       lastRefresh: entry?.auth?.last_refresh || '',
       inMagpie: Boolean(entry),
+      subscriptionUntil: subscription ? subscription.until : '',
+      subscriptionStart: subscription ? subscription.start : '',
+      subscriptionPlanType: subscription ? subscription.planType : '',
     };
   });
 

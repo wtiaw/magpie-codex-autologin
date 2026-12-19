@@ -556,6 +556,11 @@ body {
   color: var(--accent);
 }
 
+.badge-red {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
 .badge-line {
   background: transparent;
   border-color: var(--border);

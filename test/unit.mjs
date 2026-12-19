@@ -14,7 +14,7 @@ import {
   publicAccount,
 } from '../src/credentials.mjs';
 import { generateTotp, base32Decode, totpRemainingSeconds } from '../src/totp.mjs';
-import { parseRefreshOutput, buildStatuses } from '../src/magpie.mjs';
+import { parseRefreshOutput, buildStatuses, decodeJwtPayload, subscriptionInfoFromLogin } from '../src/magpie.mjs';
 import { parseSmsResponse } from '../src/sms.mjs';
 
 let passed = 0;
@@ -167,6 +167,30 @@ test('合并 lapsed / refused / 未添加 / refresh 失败状态（不依赖滞�
   assert.equal(by['refresh@example.com'].status, 'expired');
   // signin-alerts 里的 gone/usable 更新滞后于实际登录态，状态应以 logins.json 与 refresh 结果为准
   assert.equal(by['alert@example.com'].status, 'ok');
+});
+
+test('从 JWT 令牌解析账号订阅到期时间', () => {
+  const payload = {
+    'https://api.openai.com/auth': {
+      chatgpt_plan_type: 'plus',
+      chatgpt_subscription_active_start: '2026-12-19T00:00:00+00:00',
+      chatgpt_subscription_active_until: '2027-02-01T00:00:00+00:00',
+    },
+  };
+  const fakeJwt = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+  const decoded = decodeJwtPayload(fakeJwt);
+  assert.equal(decoded['https://api.openai.com/auth'].chatgpt_plan_type, 'plus');
+  const sub = subscriptionInfoFromLogin({ auth: { tokens: { id_token: fakeJwt } } });
+  assert.equal(sub.until, '2027-02-01T00:00:00+00:00');
+  assert.equal(sub.planType, 'plus');
+  assert.equal(subscriptionInfoFromLogin({ auth: { tokens: {} } }), null);
+  const { accounts } = buildStatuses({
+    credentials: { accounts: [{ email: 'exp@example.com', emailLower: 'exp@example.com', lineNumber: 1 }] },
+    logins: [{ agent: 'codex', user: 'exp@example.com', plan: 'plus', auth: { tokens: { id_token: fakeJwt } } }],
+    alerts: {},
+    cliAccounts: [],
+  });
+  assert.equal(accounts[0].subscriptionUntil, '2027-02-01T00:00:00+00:00');
 });
 
 console.log('短信解析测试');
