@@ -1,0 +1,9 @@
+{
+  "credentialsPath": "~/Documents/GPT.md",
+  "magpieExe": "",
+  "port": 18321,
+  "showBrowser": false,
+  "proxy": "",
+  "loginTimeoutSec": 120,
+  "smsTimeoutSec": 120
+}

@@ -1,0 +1,292 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  loadCredentials,
+  parseCredentialsText,
+  parseCredentialLine,
+  ensureAccountsStore,
+  loadAccountsStore,
+  upsertAccount,
+  removeAccount,
+  validateAccountFields,
+  publicAccount,
+} from '../src/credentials.mjs';
+import { generateTotp, base32Decode, totpRemainingSeconds } from '../src/totp.mjs';
+import { parseRefreshOutput, buildStatuses } from '../src/magpie.mjs';
+import { parseSmsResponse } from '../src/sms.mjs';
+
+let passed = 0;
+function test(name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    console.error(`  ✗ ${name}`);
+    console.error('    ' + (e.stack || e.message || e));
+    process.exitCode = 1;
+  }
+}
+
+const FAKE_SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+const SAMPLE_LEGACY = [
+  `alice@example.com----pass-a----https://2fa.run/2fa/${FAKE_SECRET} ----+15555550101｜https://sms.example.com/sms?token=demo-a`,
+  `bob@example.com----pass-b----http://2fa.run/2fa/${FAKE_SECRET} ----+15555550102｜https://sms.example.com/sms?token=demo-b`,
+  `carol@example.com----pass-c----http://2fa.run/2fa/${FAKE_SECRET} ----+15555550103｜https://sms.example.com/sms?token=demo-c`,
+  `dave@example.com|pass-d|${FAKE_SECRET}`,
+].join('\n');
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-codex-test-'));
+
+console.log('凭据解析测试');
+test('解析旧格式凭据文件中的 4 个账号', () => {
+  const file = path.join(tmpDir, 'legacy.md');
+  fs.writeFileSync(file, SAMPLE_LEGACY, 'utf8');
+  const creds = loadCredentials(file);
+  assert.equal(creds.exists, true);
+  assert.equal(creds.accounts.length, 4);
+  assert.equal(creds.errors.length, 0);
+});
+test('前 3 个账号使用 2fa.run 链接 + 手机号 + 短信链接', () => {
+  const parsed = parseCredentialsText(SAMPLE_LEGACY);
+  for (const acc of parsed.accounts.slice(0, 3)) {
+    assert.equal(acc.totpKind, '2fa.run');
+    assert.match(acc.totpUrl, /^https:\/\/2fa\.run\/2fa\/[A-Z0-9]+$/);
+    assert.equal(acc.totpSecret, acc.totpUrl.split('/2fa/')[1]);
+    assert.match(acc.phone, /^\+\d{6,15}$/);
+    assert.match(acc.smsUrl, /^https:\/\/sms\.example\.com\/sms\?token=/);
+  }
+});
+test('第 4 个账号解析出 Base32 密钥且没有短信接码', () => {
+  const parsed = parseCredentialsText(SAMPLE_LEGACY);
+  const acc = parsed.accounts[3];
+  assert.equal(acc.email, 'dave@example.com');
+  assert.equal(acc.totpKind, 'secret');
+  assert.equal(acc.totpSecret, FAKE_SECRET);
+  assert.equal(acc.smsUrl, '');
+});
+test('支持竖线分隔格式与裸 2fa.run token', () => {
+  const parsed = parseCredentialsText(
+    [
+      'a@example.com|pass1|JBSWY3DPEHPK3PXP',
+      'b@example.com|pass2|JBSWY3DPEHPK3PXP8JBSWY3DPEHPK3PXP',
+      'c@example.com----pass3----+14155550100｜https://sms.example.com/sms?token=abc',
+    ].join('\n'),
+  );
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.accounts.length, 3);
+  assert.equal(parsed.accounts[0].totpKind, 'secret');
+  assert.equal(parsed.accounts[1].totpKind, '2fa.run');
+  assert.equal(parsed.accounts[1].totpUrl, 'https://2fa.run/2fa/JBSWY3DPEHPK3PXP8JBSWY3DPEHPK3PXP');
+  assert.equal(parsed.accounts[2].phone, '+14155550100');
+  assert.equal(parsed.accounts[2].smsUrl, 'https://sms.example.com/sms?token=abc');
+});
+test('忽略空行、注释并报告非法行', () => {
+  const parsed = parseCredentialsText('\n# comment\nbadline\nfoo@bar.com|pw\n');
+  assert.equal(parsed.accounts.length, 1);
+  assert.equal(parsed.errors.length, 1);
+});
+test('单行解析可直接调用', () => {
+  const acc = parseCredentialLine('x@y.com|p@ss|JBSWY3DPEHPK3PXP', 1);
+  assert.equal(acc.email, 'x@y.com');
+  assert.equal(acc.password, 'p@ss');
+});
+
+console.log('TOTP 算法测试');
+test('Base32 解码与 RFC 6238 测试向量一致', () => {
+  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'; // "12345678901234567890"
+  assert.equal(base32Decode(secret).toString('utf8'), '12345678901234567890');
+  assert.equal(generateTotp(secret, { time: 59 * 1000, digits: 8 }), '94287082');
+  assert.equal(generateTotp(secret, { time: 59 * 1000, digits: 6 }), '287082');
+  assert.equal(generateTotp(secret, { time: 1111111109000, digits: 8 }), '07081804');
+});
+test('本地密钥生成 6 位数字且同周期稳定', () => {
+  const t = 1797570000000;
+  const a = generateTotp(FAKE_SECRET, { time: t });
+  const b = generateTotp(FAKE_SECRET, { time: t + 1000 });
+  assert.match(a, /^\d{6}$/);
+  assert.equal(a, b);
+});
+test('剩余秒数在 1..30 之间', () => {
+  const left = totpRemainingSeconds(1797570000000);
+  assert.ok(left >= 1 && left <= 30);
+});
+
+console.log('magpie 状态检测测试');
+test('解析 magpie accounts refresh 输出', () => {
+  const out = [
+    '✓ codex a@example.com renewed',
+    "✗ codex b@example.com b@example.com's sign-in has expired — add the account again to use it",
+    '· codex c@example.com signed in now · codex renews it itself',
+    "magpie: 1 of 3 accounts couldn't be renewed",
+  ].join('\n');
+  const r = parseRefreshOutput(out);
+  assert.ok(r.renewed.has('a@example.com'));
+  assert.ok(r.failed.has('b@example.com'));
+  assert.ok(r.failed.get('b@example.com').includes('expired'));
+  assert.ok(r.ok.has('c@example.com'));
+  assert.equal(r.summary, "magpie: 1 of 3 accounts couldn't be renewed");
+});
+test('合并 lapsed / refused / 未添加 / refresh 失败状态（不依赖滞后的 signin-alerts）', () => {
+  const credentials = {
+    accounts: [
+      { email: 'ok@example.com', emailLower: 'ok@example.com', lineNumber: 1 },
+      { email: 'lapsed@example.com', emailLower: 'lapsed@example.com', lineNumber: 2 },
+      { email: 'refused@example.com', emailLower: 'refused@example.com', lineNumber: 3 },
+      { email: 'missing@example.com', emailLower: 'missing@example.com', lineNumber: 4 },
+      { email: 'refresh@example.com', emailLower: 'refresh@example.com', lineNumber: 5 },
+      { email: 'alert@example.com', emailLower: 'alert@example.com', lineNumber: 6 },
+    ],
+  };
+  const logins = [
+    { agent: 'codex', user: 'ok@example.com', plan: 'plus' },
+    { agent: 'codex', user: 'lapsed@example.com', lapsed: 'expired' },
+    { agent: 'codex', user: 'refused@example.com', refused: 'revoked:abc' },
+    { agent: 'codex', user: 'refresh@example.com' },
+    { agent: 'codex', user: 'alert@example.com' },
+  ];
+  const alerts = {
+    'codex|alert@example.com|gone': { at: '2026-01-01T00:00:00Z' },
+    'codex|ok@example.com|gone': { at: '2026-01-01T00:00:00Z', usable: '2026-01-02T00:00:00Z' },
+  };
+  const cliAccounts = [{ user: 'ok@example.com', plan: 'plus', windows: [{ name: '5 hours', remaining: 80 }] }];
+  const { accounts } = buildStatuses({
+    credentials,
+    logins,
+    alerts,
+    refreshFailed: new Map([['refresh@example.com', 'expired']]),
+    cliAccounts,
+  });
+  const by = Object.fromEntries(accounts.map((a) => [a.email, a]));
+  assert.equal(by['ok@example.com'].status, 'ok');
+  assert.equal(by['ok@example.com'].windows.length, 1);
+  assert.equal(by['lapsed@example.com'].status, 'expired');
+  assert.equal(by['refused@example.com'].status, 'expired');
+  assert.equal(by['missing@example.com'].status, 'not_added');
+  assert.equal(by['refresh@example.com'].status, 'expired');
+  // signin-alerts 里的 gone/usable 更新滞后于实际登录态，状态应以 logins.json 与 refresh 结果为准
+  assert.equal(by['alert@example.com'].status, 'ok');
+});
+
+console.log('短信解析测试');
+test('识别无消息响应与验证码消息', () => {
+  assert.equal(parseSmsResponse('no|暂时没有消息|2026-12-31 00:00:00').empty, true);
+  const r = parseSmsResponse('ok|2026-12-18 13:00:00|【OpenAI】Your verification code is 482913. Do not share it.');
+  assert.equal(r.empty, false);
+  assert.equal(r.code, '482913');
+});
+
+console.log('GUI 账号配置测试');
+const testCfg = {
+  accountsPath: path.join(tmpDir, 'accounts.json'),
+  credentialsPath: path.join(tmpDir, 'legacy.md'),
+};
+
+test('首次使用自动从旧凭据文件迁移到 accounts.json', () => {
+  fs.writeFileSync(
+    testCfg.credentialsPath,
+    `legacy@example.com----pass123----http://2fa.run/2fa/${FAKE_SECRET}\n`,
+    'utf8',
+  );
+  const store = ensureAccountsStore(testCfg);
+  assert.equal(store.migrated, true);
+  assert.equal(store.accounts.length, 1);
+  assert.equal(store.accounts[0].email, 'legacy@example.com');
+  assert.equal(store.accounts[0].totpSecret, FAKE_SECRET);
+  assert.ok(fs.existsSync(testCfg.accountsPath));
+  const raw = JSON.parse(fs.readFileSync(testCfg.accountsPath, 'utf8'));
+  assert.equal(raw.accounts.length, 1);
+  assert.equal(raw.accounts[0].password, 'pass123');
+});
+
+test('校验邮箱、密码与 2FA 输入格式', () => {
+  assert.equal(validateAccountFields({ email: 'bad', password: 'x', totp: 'JBSWY3DPEHPK3PXP' }).ok, false);
+  assert.equal(validateAccountFields({ email: 'a@b.com', password: 'x', totp: 'not-a-secret' }).ok, false);
+  assert.equal(validateAccountFields({ email: 'a@b.com', password: 'x', totp: 'https://example.com/x' }).ok, false);
+  const ok1 = validateAccountFields({ email: 'a@b.com', password: 'x', totp: `https://2fa.run/2fa/${FAKE_SECRET}` });
+  assert.equal(ok1.ok, true);
+  assert.equal(ok1.totpKind, 'totpSecretWithUrl');
+  const ok2 = validateAccountFields({ email: 'a@b.com', password: 'x', totp: 'JBSWY3DPEHPK3PXP' });
+  assert.equal(ok2.ok, true);
+  assert.equal(ok2.totpKind, 'totpSecret');
+});
+
+test('通过配置添加账号、检测重复与不透出密钥', () => {
+  const added = upsertAccount(testCfg, {
+    mode: 'add',
+    email: 'new@example.com',
+    password: 'pw-1',
+    totp: `http://2fa.run/2fa/${FAKE_SECRET}`,
+  });
+  assert.equal(added.ok, true);
+  assert.equal(added.action, 'added');
+  const dup = upsertAccount(testCfg, {
+    mode: 'add',
+    email: 'NEW@example.com',
+    password: 'pw-2',
+    totp: 'JBSWY3DPEHPK3PXP',
+  });
+  assert.equal(dup.ok, false);
+  assert.equal(dup.status, 409);
+  const missingTotp = upsertAccount(testCfg, { mode: 'add', email: 'x@example.com', password: 'p', totp: '' });
+  assert.equal(missingTotp.ok, false);
+  const store = loadAccountsStore(testCfg);
+  const acc = store.accounts.find((a) => a.email === 'new@example.com');
+  assert.equal(acc.totpKind, '2fa.run');
+  assert.equal(acc.totpUrl, `https://2fa.run/2fa/${FAKE_SECRET}`);
+  assert.equal(acc.totpSecret, FAKE_SECRET);
+  const pub = publicAccount(acc);
+  assert.equal(pub.hasPassword, true);
+  assert.equal(pub.hasTotp, true);
+  assert.equal('password' in pub, false);
+  assert.equal('totpSecret' in pub, false);
+  assert.equal('totpUrl' in pub, false);
+});
+
+test('编辑账号时留空密码/2FA 保持原值，修改 2FA 后类型更新', () => {
+  const keep = upsertAccount(testCfg, {
+    mode: 'update',
+    email: 'new@example.com',
+    originalEmail: 'new@example.com',
+    password: '',
+    totp: '',
+  });
+  assert.equal(keep.ok, true);
+  let acc = loadAccountsStore(testCfg).accounts.find((a) => a.email === 'new@example.com');
+  assert.equal(acc.password, 'pw-1');
+  assert.equal(acc.totpSecret, FAKE_SECRET);
+
+  const change = upsertAccount(testCfg, {
+    mode: 'update',
+    email: 'new2@example.com',
+    originalEmail: 'new@example.com',
+    password: 'pw-new',
+    totp: 'JBSWY3DPEHPK3PXP',
+  });
+  assert.equal(change.ok, true);
+  acc = loadAccountsStore(testCfg).accounts.find((a) => a.email === 'new2@example.com');
+  assert.equal(acc.password, 'pw-new');
+  assert.equal(acc.totpKind, 'secret');
+  assert.equal(acc.totpUrl, '');
+  assert.equal(acc.totpSecret, 'JBSWY3DPEHPK3PXP');
+});
+
+test('移除账号并保留其他账号', () => {
+  const removed = removeAccount(testCfg, 'new2@example.com');
+  assert.equal(removed.ok, true);
+  const store = loadAccountsStore(testCfg);
+  assert.equal(store.accounts.length, 1);
+  assert.equal(store.accounts[0].email, 'legacy@example.com');
+  const missing = removeAccount(testCfg, 'nobody@example.com');
+  assert.equal(missing.ok, false);
+  assert.equal(missing.status, 404);
+});
+
+fs.rmSync(tmpDir, { recursive: true, force: true });
+
+if (!process.exitCode) {
+  console.log(`\n全部 ${passed} 项测试通过 ✓`);
+} else {
+  console.error('\n存在失败测试 ✗');
+}

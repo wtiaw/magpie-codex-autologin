@@ -1,0 +1,18 @@
+{
+  "name": "magpie-codex-autologin",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Magpie Codex 账号自动重登工具：自动完成 OpenAI 登录并把 localhost 回调回填给 magpie（不控制鼠标）",
+  "scripts": {
+    "start": "node server.mjs",
+    "gui": "node autologin.mjs gui",
+    "list": "node autologin.mjs list",
+    "check": "node autologin.mjs check",
+    "login": "node autologin.mjs login expired",
+    "test": "node test/unit.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.62.1"
+  }
+}

@@ -1,0 +1,232 @@
+# Magpie Codex 自动重登
+
+[![GitHub release](https://img.shields.io/github/v/release/wtiaw/magpie-codex-autologin)](https://github.com/wtiaw/magpie-codex-autologin/releases/latest)
+[![GitHub license](https://img.shields.io/github/license/wtiaw/magpie-codex-autologin)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)
+
+当 [magpie](https://github.com/yetone/magpie) 里的 Codex（ChatGPT）账号 refresh token 失效、提示 `sign-in has expired` 时，用这个工具一键自动重新登录。
+
+它把“点 magpie 登录 → 在浏览器里输邮箱密码 2FA → 跳转 localhost → 把地址粘回 magpie”这套流程完全自动化，并提供原生桌面 GUI 与账号管理。**全程不控制你的鼠标/键盘，也不会弹出系统默认浏览器。**
+
+![界面截图](docs/screenshot.png)
+
+## 特性
+
+- **单文件桌面 GUI**：Windows 原生窗口（WinForms + WebView2），内嵌 Node 运行时、Playwright 依赖与 .NET 运行时，下载一个 exe 即可运行。
+- **不控制鼠标**：通过 Playwright 驱动一个独立的离屏 Chrome（窗口放在屏幕外，通过 CDP 协议操作页面），不移动系统鼠标、不抢焦点。
+- **不弹默认浏览器**：`magpie accounts add codex` 默认会用 `BROWSER`/系统默认浏览器打开登录页；工具把它重定向到一个静默占位程序，登录页只在屏幕外的自动化 Chrome 中打开。
+- **自动捕获回调**：在浏览器发起 `http://localhost:1455/auth/callback?code=...` 请求时直接截获完整地址并自动回填给 magpie CLI，无需手动复制粘贴（规避 Windows 1455 端口被 Hyper-V/WSL/Docker 保留的问题）。
+- **GUI 账号管理**：在界面里直接 **添加 / 编辑 / 移除** 账号，填写邮箱、密码和 2FA 即可，无需编辑配置文件，也无需短信接码。
+- **精准检测失效**：调用 `magpie accounts refresh` 验证真实登录态，而不是只看缓存配额。
+- **自动 2FA**：
+  - `2fa.run/2fa/xxx` 链接中的 token 本身就是 Base32 TOTP 密钥，工具直接本地按 RFC 6238 生成 6 位验证码（无需访问 2fa.run 网络）；非 Base32 的 token 会自动回退到 2fa.run 页面并自动完成滑块验证；
+  - 16 位以上的 Base32 密钥、裸 token 均可直接识别；
+  - 验证码输错会自动刷新重试（最多 4 次）。
+- **可选短信兜底**：新账号不需要短信；旧格式里若带有手机号和接码链接，遇到短信验证时会自动轮询并填入。
+- **命令行模式**：适合写进脚本或计划任务。
+
+## 下载安装
+
+1. 打开 [Releases](https://github.com/wtiaw/magpie-codex-autologin/releases/latest)，下载最新的 `MagpieCodexAutoLogin.exe`（约 100MB，已包含全部运行时）。
+2. 双击运行即可，不需要安装。
+3. 首次启动会在 `%LOCALAPPDATA%\MagpieCodexAutoLogin` 解压内置组件（约 2 秒），之后启动更快。
+
+### 运行环境
+
+- Windows 10 / 11 x64
+- Microsoft Edge WebView2 Runtime（Windows 11 一般自带；Win10 如缺失请安装）
+- Google Chrome 或 Microsoft Edge（用于自动登录；优先使用本机 Chrome）
+- 已安装并运行中的 [magpie](https://github.com/yetone/magpie) 客户端（自动登录依赖其 `magpie accounts` CLI）
+
+> 登录时如果遇到 Cloudflare 人机验证一直无法通过，可勾选界面右上角「显示登录浏览器」后重试。
+
+## 使用说明
+
+### 桌面 GUI（推荐）
+
+1. 启动后会自动读取账号配置并运行一次 `magpie accounts refresh` 检测登录状态；
+2. 点击 **一键重登失效账号**，或某个账号右侧的 **重新登录**；
+3. 等待日志显示 `登录成功` 即可，无需任何手动粘贴；
+4. 账号管理：
+   - **添加账号**：点击账号列表右上角「＋ 添加账号」，填写邮箱、密码、2FA；
+   - **编辑账号**：点击账号右侧「编辑」，可修改邮箱、密码、2FA；密码与 2FA 留空表示保持原值；
+   - **移除账号**：点击账号右侧「移除」，仅从本工具的账号配置中移除，不会删除 magpie 中已经登录的账号。
+
+首次启动如果还没有 GUI 账号配置，会自动从旧凭据文件（默认 `~/Documents/GPT.md`）导入已有账号。
+
+2FA 输入支持以下任意一种写法：
+
+- `https://2fa.run/2fa/<token>` 或 `http://2fa.run/2fa/<token>` 链接
+- 裸 2fa.run token
+- 16 位以上的 Base32 密钥（如 `JBSWY3DPEHPK3PXP`）
+
+### 命令行（从源码运行）
+
+需要 Node.js 20+：
+
+```powershell
+npm install
+
+# 查看账号与状态
+node autologin.mjs list
+
+# 调用 magpie accounts refresh 做一次真实检测
+node autologin.mjs check
+
+# 自动重登所有失效 / 未添加的账号
+node autologin.mjs login expired
+
+# 登录指定账号
+node autologin.mjs login user@example.com
+
+# 登录账号配置里的全部账号
+node autologin.mjs login all
+
+# 运行内置自检测试
+node autologin.mjs test
+```
+
+启动浏览器版界面（打开 `http://127.0.0.1:18321`）：
+
+```powershell
+node autologin.mjs gui
+```
+
+## 配置与数据文件
+
+exe 版数据位于 `%LOCALAPPDATA%\MagpieCodexAutoLogin\`；Node 源码版位于项目根目录。`config.json`、`accounts.json` 与日志默认已加入 `.gitignore`，不会提交到仓库。
+
+| 文件 | 说明 |
+| --- | --- |
+| `config.json` | 程序设置（首次运行自动生成；可从 `config.example.json` 复制修改） |
+| `accounts.json` | GUI 管理的账号配置（含邮箱、密码、2FA，明文保存在本机） |
+| `server.log` | exe 内置服务日志，排查启动问题用 |
+
+`config.json` 字段：
+
+| 字段 | 说明 | 默认值 |
+| --- | --- | --- |
+| `credentialsPath` | 旧凭据文件路径（仅首次迁移到 `accounts.json` 时作为导入来源） | `~/Documents/GPT.md` |
+| `magpieExe` | magpie 可执行文件路径（留空自动从常见路径 / `PATH` 查找） | `""` |
+| `port` | GUI 本地服务端口 | `18321` |
+| `showBrowser` | 登录时是否显示浏览器窗口（`false` = 离屏运行） | `false` |
+| `proxy` | 代理地址，留空自动读取环境变量 / Windows 系统代理 | `""` |
+| `loginTimeoutSec` | 单个账号登录超时（秒） | `120` |
+| `smsTimeoutSec` | 等待短信验证码超时（秒） | `120` |
+
+可选环境变量：
+
+- `CODEX_AUTOLOGIN_CONFIG`：指定 `config.json` 路径
+- `CODEX_AUTOLOGIN_ACCOUNTS`：指定 `accounts.json` 路径
+- `MAGPIE_EXE` / `MAGPIE_CONFIG_DIR`：指定 magpie 可执行文件 / magpie 数据目录
+
+### 旧凭据文件格式（首次导入用）
+
+`accounts.json` 不存在时会自动从 `credentialsPath` 导入，支持两种常见格式，一行一个账号：
+
+```text
+邮箱----密码----https://2fa.run/2fa/<token>----+手机号｜https://sms.example.com/sms?token=xxxx
+邮箱|密码|BASE32_TOTP_SECRET
+```
+
+- 2FA 字段：`2fa.run` 链接、裸 token 或 Base32 密钥；
+- 短信字段可选，GUI 中不需要填写短信接码；
+- 以 `#` 开头的行和空行会被忽略。
+
+## 工作原理
+
+1. 调用 `magpie accounts add codex`（通过 `BROWSER` 占位程序阻止 magpie 弹出系统浏览器）获取 OpenAI OAuth 登录 URL；
+2. 启动离屏 Chrome，打开授权页，依次自动填写邮箱、密码、本地计算的 TOTP 验证码；
+3. 监听浏览器请求，捕获 `http://localhost:1455/auth/callback?code=...&state=...` 完整回调地址；
+4. 把回调地址写入 `magpie accounts add codex` 的 stdin，由 magpie 完成换取令牌并将账号写入其 `logins.json`；
+5. 通过 `magpie accounts refresh` 与 `magpie accounts codex --json` 检测失效状态与配额并展示在界面上。
+
+已验证环境：Windows 11、Chrome 159、WebView2 Runtime 159、magpie 0.1.x。
+
+## 从源码构建 exe
+
+需要：
+
+- Node.js 20+
+- .NET 8 SDK（`dotnet` 命令可用）
+- 首次执行 `npm install`
+
+一键脚本（会重新生成 `desktop/Resources/payload.zip` 并执行 `dotnet publish`）：
+
+```powershell
+npm install
+pwsh -File scripts/build-exe.ps1
+```
+
+输出位于 `dist/MagpieCodexAutoLogin.exe`（自包含 win-x64 单文件 exe）。
+
+<details>
+<summary>手动构建步骤</summary>
+
+1. 将以下文件按目录结构放入 `desktop/obj/payload-stage/`：
+   - `node.exe`（来自你的 Node.js 安装目录）
+   - `app/server.mjs`、`app/package.json`
+   - `app/src/*.mjs`、`app/public/*`
+   - `app/node_modules/playwright-core/`（来自 `npm install`）
+2. 压缩为 `desktop/Resources/payload.zip`（zip 根目录下直接是 `node.exe` 与 `app/`）；
+3. 执行：
+
+```powershell
+dotnet publish desktop\MagpieCodexAutoLogin.csproj -c Release -r win-x64 `
+  --self-contained true -p:PublishSingleFile=true `
+  -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
+  -p:DebugType=None -p:DebugSymbols=false -p:PublishReadyToRun=false -o dist
+```
+
+</details>
+
+## 目录结构
+
+```text
+magpie-codex-autologin/
+├─ autologin.mjs              Node CLI 入口（gui / list / check / login / test）
+├─ server.mjs                 本地 GUI 服务（127.0.0.1:18321）
+├─ public/                    GUI 页面（index.html / app.js / style.css）
+├─ src/
+│  ├─ config.mjs              配置、magpie 路径/代理自动识别
+│  ├─ credentials.mjs         账号配置读写、旧凭据解析、校验
+│  ├─ totp.mjs                RFC 6238 TOTP + 2fa.run 回退获取
+│  ├─ sms.mjs                 短信接码轮询（可选兜底）
+│  ├─ magpie.mjs              magpie CLI 封装、失效检测
+│  └─ login.mjs               Playwright 登录状态机
+├─ desktop/                   桌面 exe 的 C# WinForms + WebView2 源码
+│  ├─ Program.cs / MainForm.cs / BackendManager.cs
+│  ├─ MagpieCodexAutoLogin.csproj
+│  ├─ Resources/app.ico       应用图标
+│  └─ tools/make-icon.py      图标生成脚本
+├─ scripts/build-exe.ps1     一键构建单文件 exe
+├─ test/unit.mjs              单元测试
+├─ docs/screenshot.png        README 界面截图（演示数据）
+├─ config.example.json        配置示例
+├─ LICENSE                    MIT
+└─ README.md
+```
+
+## 常见问题
+
+- **未检测到 magpie**：先启动 magpie 客户端。自动登录通过 `magpie accounts add codex` 完成，检测依赖 magpie 的登录记录。
+- **为什么登录时看不到浏览器？**：默认使用离屏 Chrome，不会出现在桌面上；勾选「显示登录浏览器」可显示窗口。
+- **一直在 Cloudflare 验证**：勾选右上角「显示登录浏览器」重试，或更换网络/代理后再试。
+- **要求邮箱验证码（Check your inbox）**：工具无法读取邮箱验证码，日志会明确提示，此时需手动在 magpie 里添加一次该账号。
+- **要求短信验证但超时**：确认旧凭据里的接码链接可访问且已收到短信，可在 `config.json` 调大 `smsTimeoutSec`。
+- **提示账号已存在 / 保存失败**：邮箱不区分大小写且不可重复；添加账号时密码和 2FA 为必填。
+- **移除账号后 magpie 里还在**：移除只影响本工具的自动重登配置，不会操作 magpie 已登录账号；如需删除请在 magpie 中操作。
+- **exe 体积为什么约 100MB？**：内嵌了 Node 运行时、Playwright 依赖和自包含 .NET 运行时，换取无需安装任何运行库。
+- **WebView2 缺失**：Windows 11 一般自带；若提示缺失请安装 Microsoft Edge WebView2 Runtime。
+- **计划任务自动重登（源码版）**：可定时执行 `node <项目路径>\autologin.mjs login expired`，建议勾选「只在用户登录时运行」，因为需要桌面会话启动离屏 Chrome。
+
+## 安全与隐私
+
+- 服务只监听 `127.0.0.1`，不对外网开放。
+- 密码与 2FA 密钥仅保存在本机 `accounts.json`，界面与 `/api/state` 不会返回密码、TOTP 密钥或 OAuth 回调 code；日志也不会打印密码和验证码。
+- 注意 `accounts.json` 为明文存储，请妥善保护本机账户与该文件，不要将其提交到公开仓库（已在 `.gitignore` 中忽略）。
+- 本工具仅用于管理你自己拥有且有权使用的账号，请遵守 OpenAI 与 magpie 的服务条款。
+
+## License
+
+[MIT](LICENSE)

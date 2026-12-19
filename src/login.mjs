@@ -1,0 +1,575 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright-core';
+import { PROJECT_ROOT, sleep } from './config.mjs';
+import { startAddCodex } from './magpie.mjs';
+import { TotpService } from './totp.mjs';
+import { fetchSmsText, pollSmsCode } from './sms.mjs';
+
+const CALLBACK_RE = /^http:\/\/localhost:1455\/auth\/callback/i;
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function readPageInfo(page) {
+  try {
+    return await page.evaluate(() => {
+      const isVisible = (el) => {
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+      };
+      const inputs = [...document.querySelectorAll('input')]
+        .filter(isVisible)
+        .map((el) => ({
+          name: el.name || '',
+          type: el.type || '',
+          id: el.id || '',
+          placeholder: el.placeholder || '',
+          value: el.value || '',
+          autocomplete: el.getAttribute('autocomplete') || '',
+          label: el.getAttribute('aria-label') || '',
+        }));
+      const buttons = [...document.querySelectorAll('button,[role=button],a')]
+        .filter(isVisible)
+        .map((el) => ({
+          tag: el.tagName,
+          type: el.getAttribute('type') || '',
+          text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80),
+          aria: el.getAttribute('aria-label') || '',
+        }));
+      return {
+        title: document.title || '',
+        url: location.href || '',
+        bodyText: (document.body ? document.body.innerText : '').slice(0, 5000),
+        inputs,
+        buttons,
+      };
+    });
+  } catch {
+    return { title: '', url: page.url(), bodyText: '', inputs: [], buttons: [] };
+  }
+}
+
+function findErrorLine(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const pats = [
+    /incorrect/i,
+    /invalid/i,
+    /wrong/i,
+    /failed/i,
+    /expired/i,
+    /try again/i,
+    /too many/i,
+    /doesn't exist/i,
+    /couldn't find/i,
+    /not recognized/i,
+    /blocked/i,
+    /拒绝/,
+    /错误/,
+    /失败/,
+  ];
+  for (const line of lines) {
+    if (line.length > 160) continue;
+    if (pats.some((re) => re.test(line))) return line;
+  }
+  return '';
+}
+
+async function clickContinue(page) {
+  const labels = ['Continue', 'Next', 'Verify', 'Submit', 'Authorize', 'Allow', 'Log in', 'Sign in', '继续', '验证'];
+  for (const label of labels) {
+    const loc = page
+      .locator('button[type=submit], button')
+      .filter({ hasText: new RegExp('^\\s*' + escapeRegex(label) + '\\s*$', 'i') })
+      .first();
+    if (await loc.isVisible().catch(() => false)) {
+      await loc.click({ timeout: 8000 }).catch(() => {});
+      return label;
+    }
+  }
+  const submit = page.locator('button[type=submit]').first();
+  if (await submit.isVisible().catch(() => false)) {
+    await submit.click({ timeout: 8000 }).catch(() => {});
+    return 'submit';
+  }
+  return '';
+}
+
+function pickInput(info, kinds) {
+  for (const kind of kinds) {
+    const hit = info.inputs.find((i) => kind(i));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function errorScreenshotPath(email) {
+  const dir = path.join(PROJECT_ROOT, 'logs');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // ignore
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const safe = String(email || 'unknown').replace(/[^a-zA-Z0-9._@-]/g, '_');
+  return path.join(dir, `error-${safe}-${stamp}.png`);
+}
+
+// magpie accounts add 会在后台尝试用 BROWSER（或系统默认浏览器）打开授权链接；
+// 我们用内置离屏 Chrome 接管登录，所以把 BROWSER 指向一个静默退出的占位程序，
+// 避免用户桌面上弹出 ChatGPT 登录页。
+function resolveNoopBrowser(cfg) {
+  const candidates = [
+    process.env.CODEX_AUTOLOGIN_NOOP_BROWSER,
+    cfg.noopBrowser,
+    path.join(PROJECT_ROOT, 'Magpie Codex 自动重登.exe'),
+    path.join(PROJECT_ROOT, 'MagpieCodexAutoLogin.exe'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.statSync(p).isFile()) return p;
+    } catch {
+      // try next
+    }
+  }
+  try {
+    const dir = path.join(os.tmpdir(), 'magpie-codex-autologin');
+    fs.mkdirSync(dir, { recursive: true });
+    const cmd = path.join(dir, 'noop-browser.cmd');
+    if (!fs.existsSync(cmd)) {
+      fs.writeFileSync(cmd, '@echo off\r\nexit /b 0\r\n', 'ascii');
+    }
+    return cmd;
+  } catch {
+    return '';
+  }
+}
+
+export class LoginRunner {
+  constructor(cfg, { log = () => {}, onStep = () => {}, showBrowser } = {}) {
+    this.cfg = cfg;
+    this.log = log;
+    this.onStep = onStep;
+    this.showBrowser = showBrowser === undefined ? cfg.showBrowser : showBrowser;
+    this.proxy = cfg.proxy ? { server: cfg.proxy, bypass: 'localhost,127.0.0.1,::1' } : undefined;
+    this.browser = null;
+    this.browserName = '';
+    this.totpCtx = null;
+    this.totp = new TotpService({ getTotpContext: () => this.getTotpContext(), log: (m) => this.log(m) });
+    this.addSession = null;
+    this.cancelRequested = false;
+  }
+
+  setLogger(fn) {
+    this.log = fn;
+    this.totp.log = fn;
+  }
+
+  async ensureBrowser() {
+    if (this.browser) return this.browser;
+    const baseArgs = ['--disable-blink-features=AutomationControlled'];
+    if (!this.showBrowser) {
+      baseArgs.push('--window-position=-32000,-32000', '--window-size=1280,900');
+    }
+    const baseOpts = {
+      headless: false,
+      args: baseArgs,
+      ...(this.proxy ? { proxy: this.proxy } : {}),
+    };
+    const attempts = [
+      { channel: 'chrome' },
+      { channel: 'msedge' },
+      {},
+    ];
+    const errors = [];
+    for (const extra of attempts) {
+      try {
+        this.browser = await chromium.launch({ ...baseOpts, ...extra });
+        this.browserName = extra.channel || 'chromium';
+        this.log(`已启动 ${this.browserName} 浏览器（${this.showBrowser ? '显示窗口' : '离屏运行，不占用鼠标/桌面'}）`, 'debug');
+        return this.browser;
+      } catch (e) {
+        errors.push(`${extra.channel || 'chromium'}: ${String(e.message || e).split('\n')[0]}`);
+      }
+    }
+    throw new Error('无法启动浏览器（需要安装 Chrome 或 Edge）: ' + errors.join(' | '));
+  }
+
+  async getTotpContext() {
+    if (this.totpCtx) return this.totpCtx;
+    const browser = await this.ensureBrowser();
+    this.totpCtx = await browser.newContext({ viewport: { width: 1100, height: 800 }, locale: 'en-US' });
+    return this.totpCtx;
+  }
+
+  async cancel() {
+    this.cancelRequested = true;
+    if (this.addSession) {
+      try {
+        this.addSession.kill();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.browser) {
+      const b = this.browser;
+      this.browser = null;
+      this.totpCtx = null;
+      await b.close().catch(() => {});
+    }
+  }
+
+  async close() {
+    await this.totp.close().catch(() => {});
+    if (this.totpCtx) {
+      await this.totpCtx.close().catch(() => {});
+      this.totpCtx = null;
+    }
+    if (this.browser) {
+      const b = this.browser;
+      this.browser = null;
+      await b.close().catch(() => {});
+    }
+  }
+
+  async loginAccount(account) {
+    const email = account.email;
+    this.cancelRequested = false;
+    this.onStep('preparing', `准备登录 ${email}`);
+    let ctx = null;
+    let page = null;
+    let add = null;
+    try {
+      const browser = await this.ensureBrowser();
+      this.log(`[${email}] 启动 magpie 登录流程…`);
+      this.onStep('requesting-url', '向 magpie 请求登录链接…');
+      const noopBrowser = resolveNoopBrowser(this.cfg);
+      if (noopBrowser) {
+        this.log(`[${email}] 已禁止 magpie 弹出系统默认浏览器，仅由离屏自动化浏览器完成登录`, 'debug');
+      }
+      add = await startAddCodex(this.cfg, {
+        env: noopBrowser ? { BROWSER: noopBrowser } : undefined,
+        onOutput: (line) => {
+          if (/^https:\/\/auth\.openai\.com\/oauth\/authorize/i.test(line)) {
+            this.log(`[${email}] magpie 已生成 OpenAI 授权链接`, 'debug');
+          } else if (/Paste its whole address|Finish signing in/i.test(line)) {
+            this.log(`[${email}] ${line}`, 'debug');
+          } else if (/added|signed in|error|failed/i.test(line)) {
+            this.log(`[${email}] magpie: ${line}`, 'debug');
+          }
+        },
+      });
+      this.addSession = add;
+      this.log(`[${email}] 已获取授权链接，正在打开登录页…`);
+      this.onStep('opening', '打开 OpenAI 登录页…');
+
+      ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US' });
+      page = await ctx.newPage();
+
+      let smsBaseline = '';
+      if (account.smsUrl) {
+        smsBaseline = await fetchSmsText(account.smsUrl, { requestContext: ctx.request }).catch(() => '');
+      }
+
+      let callbackUrl = '';
+      const onRequest = (req) => {
+        const u = req.url();
+        if (!callbackUrl && CALLBACK_RE.test(u) && u.includes('code=')) {
+          callbackUrl = u;
+          this.log(`[${email}] 已捕获 localhost 回调地址`, 'success');
+          this.onStep('callback', '已捕获 localhost 回调地址');
+        }
+      };
+      page.on('request', onRequest);
+
+      await page.goto(add.url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) => {
+        this.log(`[${email}] 打开授权页时出现导航提示: ${String(e.message || e).split('\n')[0]}`, 'debug');
+      });
+
+      const timeoutMs = Math.max(60, this.cfg.loginTimeoutSec || 120) * 1000;
+      const deadline = Date.now() + timeoutMs;
+
+      let emailSubmitted = false;
+      let emailSubmittedAt = 0;
+      let passwordSubmitted = false;
+      let passwordSubmittedAt = 0;
+      let lastTotpSubmitAt = 0;
+      let totpAttempts = 0;
+      let smsAttempts = 0;
+      let lastSmsSubmitAt = 0;
+      let phoneSubmitted = false;
+      let phoneSubmittedAt = 0;
+      let phoneAttempts = 0;
+      let lastCfClickAt = 0;
+      let consentClicks = 0;
+      let lastNotice = '';
+      let lastNoticeAt = 0;
+      let lastInfo = { title: '', url: page.url(), bodyText: '', inputs: [], buttons: [] };
+      let resumeNote = '';
+
+      const notice = (msg, level = 'info') => {
+        const now = Date.now();
+        if (msg === lastNotice && now - lastNoticeAt < 12000) return;
+        lastNotice = msg;
+        lastNoticeAt = now;
+        this.log(`[${email}] ${msg}`, level);
+      };
+
+      while (!callbackUrl && Date.now() < deadline) {
+        if (this.cancelRequested) throw new Error('已取消登录');
+        if (page.isClosed()) throw new Error('登录页面被关闭');
+        const info = await readPageInfo(page);
+        lastInfo = info;
+        const curUrl = info.url || page.url();
+        if (!callbackUrl && CALLBACK_RE.test(curUrl) && curUrl.includes('code=')) {
+          callbackUrl = curUrl;
+          this.log(`[${email}] 已从当前页面地址捕获 localhost 回调`, 'success');
+          break;
+        }
+        const text = info.bodyText || '';
+        const title = info.title || '';
+        const hay = `${title}\n${text}`;
+
+        const emailInput = pickInput(info, [(i) => i.type === 'email', (i) => i.name === 'email', (i) => i.autocomplete === 'email']);
+        const passwordInput = pickInput(info, [(i) => i.type === 'password', (i) => i.name === 'current-password']);
+        const codeInput = pickInput(info, [(i) => i.name === 'code', (i) => i.autocomplete === 'one-time-code']);
+        const phoneInput = pickInput(info, [(i) => i.type === 'tel', (i) => /phone/i.test(i.name), (i) => /phone/i.test(i.placeholder)]);
+
+        // 1) Cloudflare / security verification interstitial
+        if (!emailInput && !passwordInput && /Just a moment|Performing security verification|Verify you are human|Checking your browser|Cloudflare/i.test(hay)) {
+          notice('OpenAI 正在进行 Cloudflare 安全校验，等待自动通过…');
+          this.onStep('cloudflare', '等待 Cloudflare 安全校验通过…');
+          if (Date.now() - lastCfClickAt > 4000) {
+            lastCfClickAt = Date.now();
+            for (const frame of page.frames()) {
+              if (!/challenges\.cloudflare\.com/i.test(frame.url())) continue;
+              const box = frame.locator('input[type=checkbox], label').first();
+              if (await box.count().catch(() => 0)) {
+                await box.click({ timeout: 1500 }).catch(() => {});
+              }
+            }
+          }
+          await sleep(700);
+          continue;
+        }
+
+        // 2) Email step
+        if (emailInput && !passwordInput) {
+          if (!emailSubmitted) {
+            await page.locator('input[type=email], input[name=email], input[autocomplete=email]').first().fill(email);
+            await clickContinue(page);
+            emailSubmitted = true;
+            emailSubmittedAt = Date.now();
+            this.log(`[${email}] 已填写邮箱，等待密码页…`, 'info');
+            this.onStep('email', '已填写邮箱');
+            await sleep(1000);
+            continue;
+          }
+          if (Date.now() - emailSubmittedAt > 6000) {
+            const err = findErrorLine(text);
+            if (err) throw new Error('邮箱步骤失败: ' + err);
+          }
+          await sleep(600);
+          continue;
+        }
+
+        // 3) Password step
+        if (passwordInput) {
+          if (!passwordSubmitted) {
+            await page.locator('input[type=password]').first().fill(account.password);
+            await clickContinue(page);
+            passwordSubmitted = true;
+            passwordSubmittedAt = Date.now();
+            this.log(`[${email}] 已填写密码，等待 2FA 验证…`, 'info');
+            this.onStep('password', '已填写密码');
+            await sleep(1200);
+            continue;
+          }
+          if (Date.now() - passwordSubmittedAt > 5000) {
+            const err = findErrorLine(text);
+            if (err) throw new Error('密码步骤失败: ' + err);
+            if (Date.now() - passwordSubmittedAt > 12000) {
+              throw new Error('提交密码后页面仍停留在密码页，可能密码错误或需要人工处理');
+            }
+          }
+          await sleep(600);
+          continue;
+        }
+
+        // 4) Phone number step
+        if (phoneInput && !codeInput) {
+          if (!account.phone) throw new Error('登录需要填写手机号，但凭据文件中没有手机号');
+          const digits = account.phone.replace(/\D/g, '');
+          const phoneCandidates = [account.phone];
+          if (digits.startsWith('1') && digits.length === 11) phoneCandidates.push(digits.slice(1));
+          phoneCandidates.push(digits);
+          if (!phoneSubmitted || (Date.now() - phoneSubmittedAt > 5000 && phoneAttempts < phoneCandidates.length)) {
+            if (phoneSubmitted) {
+              const err = findErrorLine(text);
+              this.log(`[${email}] 手机号提交后页面未跳转${err ? ': ' + err : ''}，尝试其他格式…`, 'warn');
+            }
+            const value = phoneCandidates[Math.min(phoneAttempts, phoneCandidates.length - 1)];
+            await page.locator('input[type=tel], input[name*=phone i], input[placeholder*=phone i]').first().fill(value);
+            await clickContinue(page);
+            phoneAttempts += 1;
+            phoneSubmitted = true;
+            phoneSubmittedAt = Date.now();
+            this.log(`[${email}] 已提交手机号，等待短信验证码…`, 'info');
+            this.onStep('phone', '已提交手机号');
+            await sleep(1200);
+            continue;
+          }
+          if (phoneSubmitted && phoneAttempts >= phoneCandidates.length && Date.now() - phoneSubmittedAt > 8000) {
+            const err = findErrorLine(text);
+            if (err) throw new Error('手机号步骤失败: ' + err);
+            if (Date.now() - phoneSubmittedAt > 15000) {
+              throw new Error('提交手机号后页面仍停留在手机号步骤');
+            }
+          }
+          await sleep(600);
+          continue;
+        }
+
+        // 5) One-time / MFA code step
+        if (codeInput || /mfa-challenge/i.test(curUrl) || /Check your authenticator app|Enter the current 6-digit code/i.test(hay)) {
+          const isAuthenticator =
+            /authenticator app|authenticator|google authenticator|身份验证器|验证器/i.test(hay) ||
+            /mfa-challenge/i.test(curUrl) ||
+            /Check your authenticator/i.test(title);
+          if (isAuthenticator) {
+            if (!codeInput) {
+              await sleep(500);
+              continue;
+            }
+            if (Date.now() - lastTotpSubmitAt < 3500) {
+              await sleep(500);
+              continue;
+            }
+            const err = findErrorLine(text);
+            if (totpAttempts > 0 && err) this.log(`[${email}] 上次 2FA 验证码未通过: ${err}`, 'warn');
+            if (totpAttempts >= 4) throw new Error(`2FA 验证码多次未通过${err ? ': ' + err : ''}`);
+            this.onStep('totp', '获取 2FA 验证码…');
+            let code;
+            try {
+              code = await this.totp.getCode(account);
+            } catch (e) {
+              throw new Error('获取 2FA 验证码失败: ' + e.message);
+            }
+            if (this.cancelRequested) throw new Error('已取消登录');
+            await page.locator('input[name=code], input[autocomplete=one-time-code]').first().fill(code);
+            await clickContinue(page);
+            totpAttempts += 1;
+            lastTotpSubmitAt = Date.now();
+            this.log(`[${email}] 已填写 2FA 验证码（第 ${totpAttempts} 次尝试），等待跳转…`, 'info');
+            this.onStep('totp-submitted', '已提交 2FA 验证码');
+            await sleep(900);
+            continue;
+          }
+
+          // Not an authenticator code: decide between SMS / email code
+          const smsLike =
+            /text message|SMS|sent .*phone|sent to your phone|phone number|手机|短信/i.test(hay) ||
+            (Boolean(account.smsUrl) && !/email|inbox|邮箱|邮件/i.test(hay));
+          const emailLike = /email|inbox|邮箱|邮件/i.test(hay);
+          if (smsLike && !emailLike) {
+            if (!account.smsUrl) throw new Error('登录需要短信验证码，但凭据文件中没有短信接码链接');
+            if (!codeInput) {
+              await sleep(500);
+              continue;
+            }
+            if (Date.now() - lastSmsSubmitAt < 5000) {
+              await sleep(500);
+              continue;
+            }
+            if (smsAttempts >= 3) throw new Error('短信验证码多次未通过');
+            this.onStep('sms', '等待短信验证码…');
+            const code = await pollSmsCode({
+              smsUrl: account.smsUrl,
+              baseline: smsBaseline,
+              timeoutMs: (this.cfg.smsTimeoutSec || 120) * 1000,
+              requestContext: ctx.request,
+              log: (m) => this.log(`[${email}] ${m}`),
+            });
+            await page.locator('input[name=code], input[autocomplete=one-time-code]').first().fill(code);
+            await clickContinue(page);
+            smsAttempts += 1;
+            lastSmsSubmitAt = Date.now();
+            // 让下一次重试忽略已经消费过的这条短信
+            smsBaseline = await fetchSmsText(account.smsUrl, { requestContext: ctx.request }).catch(() => smsBaseline);
+            this.log(`[${email}] 已填写短信验证码（第 ${smsAttempts} 次尝试）`, 'info');
+            this.onStep('sms-submitted', '已提交短信验证码');
+            await sleep(900);
+            continue;
+          }
+          if (emailLike) {
+            throw new Error('登录要求邮箱验证码（Check your inbox），当前未配置邮箱读取，无法自动完成');
+          }
+          throw new Error(`登录要求输入验证码，但无法识别验证码类型（${title || curUrl}）`);
+        }
+
+        // 6) Consent / authorization page
+        if (/authorize|consent|授权/i.test(curUrl) && consentClicks < 4) {
+          const clicked = await clickContinue(page);
+          if (clicked) {
+            consentClicks += 1;
+            this.log(`[${email}] 已点击授权页按钮 "${clicked}"，等待回调…`, 'info');
+            await sleep(1200);
+            continue;
+          }
+        }
+
+        // 7) Something else: surface a hint now and then
+        notice(`等待页面变化（${title || '无标题'}）`, 'debug');
+        await sleep(700);
+      }
+
+      if (!callbackUrl) {
+        if (page) {
+          await page.screenshot({ path: errorScreenshotPath(email) }).catch(() => {});
+        }
+        const err = findErrorLine(lastInfo.bodyText);
+        throw new Error(
+          `等待登录回调超时，当前页面「${lastInfo.title || '未知'}」${err ? ': ' + err : ''}${resumeNote}`,
+        );
+      }
+
+      this.onStep('exchanging', '把回调地址回填给 magpie，等待换取令牌…');
+      add.submitCallback(callbackUrl);
+      this.log(`[${email}] 已将 localhost 回调地址回填给 magpie，等待其完成登录…`, 'info');
+      const done = await add.waitDone(60000);
+      if (!done.ok) {
+        const tail = String(done.output || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter((s) => s && !/^https?:\/\//i.test(s) && !/OAuth|Finish signing in/i.test(s))
+          .slice(-3)
+          .join(' | ');
+        throw new Error(`magpie 换取登录令牌失败${done.timeout ? '（超时）' : ''}${tail ? ': ' + tail : ''}`);
+      }
+      this.log(`[${email}] 登录成功，magpie 已更新账号${done.addedEmail ? ': ' + done.addedEmail : ''}`, 'success');
+      this.onStep('done', '登录成功');
+      return { ok: true, email, addedEmail: done.addedEmail || email, message: '登录成功' };
+    } catch (e) {
+      const message = String(e.message || e);
+      this.log(`[${email}] 登录失败: ${message}`, 'error');
+      this.onStep('error', message);
+      if (add && !add.exited) {
+        try {
+          add.kill();
+        } catch {
+          // ignore
+        }
+      }
+      return { ok: false, email, message };
+    } finally {
+      if (this.addSession === add) this.addSession = null;
+      if (ctx) await ctx.close().catch(() => {});
+    }
+  }
+}

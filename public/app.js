@@ -1,0 +1,542 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let data = null;
+  let logsHiddenBefore = 0;
+  let lastLogKey = '';
+  let pollTimer = null;
+  let toastTimer = null;
+  let pendingDeleteEmail = '';
+
+  function escapeHtml(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+
+  function fmtReset(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function windowName(name) {
+    return String(name || '')
+      .replace(/hours?/gi, '小时')
+      .replace(/days?/gi, '天')
+      .replace(/minutes?/gi, '分钟');
+  }
+
+  function toast(message, kind = '') {
+    const el = $('toast');
+    el.textContent = message;
+    el.className = 'toast show ' + kind;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.className = 'toast ' + kind;
+    }, 3200);
+  }
+
+  async function api(path, method = 'GET', body) {
+    const opts = { method, cache: 'no-store', headers: {} };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    let json = {};
+    try {
+      json = await res.json();
+    } catch {
+      // ignore
+    }
+    if (!res.ok) throw new Error(json.error || `请求失败 (${res.status})`);
+    return json;
+  }
+
+  function statusOf(acc, job) {
+    if (job && job.running && job.currentEmail && job.currentEmail.toLowerCase() === acc.email.toLowerCase()) {
+      return { cls: 'logging', label: job.message || '登录中…' };
+    }
+    if (acc.status === 'ok') return { cls: 'ok', label: '登录正常' };
+    if (acc.status === 'expired') return { cls: 'expired', label: '登录已失效' };
+    if (acc.status === 'not_added') return { cls: 'not_added', label: '未添加到 magpie' };
+    return { cls: 'unknown', label: '状态未知' };
+  }
+
+  function renderQuota(acc) {
+    const windows = Array.isArray(acc.windows) ? acc.windows : [];
+    if (!windows.length) {
+      return `<div class="quota-empty">${acc.status === 'ok' ? '配额信息暂未同步' : '暂无配额缓存'}</div>`;
+    }
+    return windows
+      .map((w) => {
+        const remaining = Math.max(0, Math.min(100, Number(w.remaining) || 0));
+        const cls = remaining < 10 ? 'crit' : remaining < 30 ? 'low' : '';
+        const reset = fmtReset(w.resetsAt);
+        return `
+          <div class="quota-row">
+            <div class="quota-top">
+              <span class="quota-name">${escapeHtml(windowName(w.name))}</span>
+              <span class="quota-val">剩余 ${remaining}%${reset ? ' · 重置 ' + escapeHtml(reset) : ''}</span>
+            </div>
+            <div class="quota-bar"><div class="quota-fill ${cls}" style="width:${remaining}%"></div></div>
+          </div>`;
+      })
+      .join('');
+  }
+
+  function renderAccount(acc, job) {
+    const st = statusOf(acc, job);
+    const isBusy = job && job.running;
+    const isActive = isBusy && job.currentEmail && job.currentEmail.toLowerCase() === acc.email.toLowerCase();
+    const totpBadge =
+      acc.totpKind === '2fa.run'
+        ? '<span class="badge badge-blue">2FA · 2fa.run</span>'
+        : acc.totpKind === 'secret'
+          ? '<span class="badge badge-blue">2FA · 本地密钥</span>'
+          : '<span class="badge badge-line">无 2FA</span>';
+    const planBadge = acc.plan ? `<span class="badge badge-orange">${escapeHtml(acc.plan)}</span>` : '';
+    const msg = acc.message
+      ? `<div class="acc-message ${acc.status === 'expired' ? 'bad' : ''}" title="${escapeHtml(acc.message)}">${escapeHtml(acc.message)}</div>`
+      : '';
+    const needsLogin = acc.status === 'expired' || acc.status === 'not_added';
+    const btnCls = needsLogin ? 'btn btn-primary login-btn' : 'btn btn-secondary login-btn';
+    const btnLabel = isBusy ? (isActive ? '登录中…' : '等待中…') : needsLogin ? '重新登录' : '重新登录';
+    return `
+      <div class="account ${isActive ? 'active' : ''}" data-email="${escapeHtml(acc.email)}">
+        <div class="acc-main">
+          <div class="acc-email">${escapeHtml(acc.email)}</div>
+          <div class="acc-meta">
+            ${planBadge}
+            ${totpBadge}
+          </div>
+        </div>
+        <div class="acc-status">
+          <span class="status-pill status-${st.cls}">${escapeHtml(st.label)}</span>
+          ${msg}
+        </div>
+        <div class="acc-quota">${renderQuota(acc)}</div>
+        <div class="acc-actions">
+          <button type="button" class="${btnCls}" data-login="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>${btnLabel}</button>
+          <button type="button" class="btn btn-sm" data-edit="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>编辑</button>
+          <button type="button" class="btn btn-remove btn-sm" data-delete="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>移除</button>
+        </div>
+      </div>`;
+  }
+
+  function renderJob(job) {
+    const banner = $('jobBanner');
+    if (!job || !job.startedAt) {
+      banner.className = 'job-banner hidden';
+      return;
+    }
+    banner.className = 'job-banner ' + (job.running ? '' : job.ok ? 'ok' : 'bad');
+    $('jobSpinner').classList.toggle('hidden', !job.running);
+    $('btnCancel').classList.toggle('hidden', !job.running);
+    if (job.running) {
+      $('jobTitle').textContent = job.currentEmail ? `正在自动登录 ${job.currentEmail}` : '正在准备登录任务…';
+      $('jobStep').textContent = job.message || '处理中…';
+    } else {
+      $('jobTitle').textContent = job.ok ? `任务完成 · ${job.message}` : `任务结束 · ${job.message}`;
+      $('jobStep').textContent = job.emails && job.emails.length ? `本次目标: ${job.emails.join('、')}` : '';
+    }
+    const results = Array.isArray(job.results) ? job.results : [];
+    $('jobResults').innerHTML = results
+      .map(
+        (r) =>
+          `<div class="job-result"><span class="${r.ok ? 'ok' : 'bad'}">${r.ok ? '✓' : '✗'}</span><span>${escapeHtml(r.email)}</span><span>${escapeHtml(r.message || '')}</span></div>`,
+      )
+      .join('');
+  }
+
+  function renderLogs(logs) {
+    const el = $('logs');
+    const list = (logs || []).filter((l) => l.time > logsHiddenBefore);
+    const last = list[list.length - 1];
+    const key = `${list.length}:${last ? last.time + last.text.slice(0, 20) : ''}`;
+    if (key === lastLogKey) return;
+    lastLogKey = key;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!list.length) {
+      el.innerHTML = '<div class="log-empty">暂无日志</div>';
+      return;
+    }
+    el.innerHTML = list
+      .map(
+        (l) =>
+          `<div class="log-line ${escapeHtml(l.level || 'info')}"><span class="log-time">${escapeHtml(fmtTime(l.time))}</span><span class="log-text">${escapeHtml(l.text)}</span></div>`,
+      )
+      .join('');
+    if (atBottom || !el.dataset.initialized) {
+      el.scrollTop = el.scrollHeight;
+      el.dataset.initialized = '1';
+    }
+  }
+
+  function render() {
+    if (!data) return;
+    const accounts = data.accounts || [];
+    const job = data.job || {};
+    const total = accounts.length;
+    const okCount = accounts.filter((a) => a.status === 'ok').length;
+    const expiredCount = accounts.filter((a) => a.status === 'expired').length;
+    const missingCount = accounts.filter((a) => a.status === 'not_added').length;
+
+    $('statTotal').textContent = String(total);
+    $('statOk').textContent = String(okCount);
+    $('statExpired').textContent = String(expiredCount);
+    $('statMissing').textContent = String(missingCount);
+    const fileEl = $('statFile');
+    fileEl.textContent = data.credentials.filePath || '';
+    fileEl.title = data.credentials.filePath || '';
+
+    const magpieEl = $('magpieStatus');
+    if (data.magpie && data.magpie.running) {
+      magpieEl.className = 'pill pill-ok';
+      magpieEl.textContent = `magpie 运行中${data.magpie.version ? ' · v' + data.magpie.version : ''}`;
+    } else {
+      magpieEl.className = 'pill pill-bad';
+      magpieEl.textContent = '未检测到运行中的 magpie';
+    }
+
+    const warnings = [];
+    if (data.credentials && data.credentials.errors && data.credentials.errors.length) {
+      warnings.push('账号配置提示: ' + data.credentials.errors.join('；'));
+    }
+    if (!data.credentials.exists) {
+      warnings.push(`找不到账号配置文件: ${data.credentials.filePath}`);
+    }
+    if (data.magpie && !data.magpie.running) {
+      warnings.push('未检测到正在运行的 magpie，请先打开 magpie 再执行自动重登。');
+    }
+    if (job.running && data.settings && !data.settings.showBrowser) {
+      warnings.push('登录正在离屏浏览器中运行（不会占用鼠标）；若长时间停在 Cloudflare 验证，可勾选右上角「显示登录浏览器」后重试。');
+    }
+    $('warnings').innerHTML = warnings.map((w) => `<div class="warning-item">${escapeHtml(w)}</div>`).join('');
+
+    const showBrowserEl = $('showBrowser');
+    if (document.activeElement !== showBrowserEl) {
+      showBrowserEl.checked = Boolean(data.settings && data.settings.showBrowser);
+    }
+
+    const stamps = [];
+    if (data.lastRefresh && data.lastRefresh.at) stamps.push(`上次检测 ${fmtTime(data.lastRefresh.at)}`);
+    $('refreshStamp').textContent = stamps.join(' · ');
+
+    const extras = data.extraCodexAccounts || [];
+    $('accountsSub').textContent = `${total} 个已配置账号${extras.length ? ` · magpie 里另有 ${extras.length} 个未在账号配置中的 Codex 账号` : ''}`;
+
+    const accountsEl = $('accounts');
+    if (!accounts.length) {
+      accountsEl.innerHTML = '<div class="empty">还没有配置账号，点击右上角「添加账号」添加邮箱、密码和 2FA 密钥。</div>';
+    } else {
+      accountsEl.innerHTML = accounts.map((a) => renderAccount(a, job)).join('');
+    }
+
+    renderJob(job);
+    renderLogs(data.logs || []);
+
+    const busy = Boolean(job.running) || Boolean(job.starting);
+    $('btnRefresh').disabled = busy;
+    $('btnLoginExpired').disabled = busy;
+    $('btnCancel').disabled = !job.running;
+    $('btnAddAccount').disabled = busy;
+
+    $('footMeta').textContent = [
+      data.settings && data.settings.magpieExe ? `magpie: ${data.settings.magpieExe}` : '',
+      data.settings && data.settings.proxy ? `代理: ${data.settings.proxy}` : '代理: 系统默认',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    document.title = job.running ? `● 正在登录 ${job.currentEmail || ''} · Magpie Codex 自动重登` : 'Magpie Codex 自动重登';
+  }
+
+  async function poll() {
+    try {
+      const res = await fetch('/api/state', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      data = await res.json();
+      render();
+    } catch {
+      const el = $('magpieStatus');
+      el.className = 'pill pill-bad';
+      el.textContent = 'GUI 服务连接中断';
+    } finally {
+      const fast = data && data.job && data.job.running;
+      pollTimer = setTimeout(poll, fast ? 600 : 1100);
+    }
+  }
+
+  async function refreshStatus() {
+    const btn = $('btnRefresh');
+    if (btn.disabled) return;
+    const old = btn.innerHTML;
+    btn.classList.add('loading');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="btn-icon">⟳</span> 检测中…';
+    try {
+      const res = await api('/api/refresh', 'POST', {});
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      const failed = res.state && res.state.lastRefresh ? res.state.lastRefresh.failed.length : 0;
+      toast(failed ? `检测完成，${failed} 个账号需要重新登录` : '检测完成，所有账号登录状态正常', failed ? '' : 'ok');
+    } catch (e) {
+      toast(e.message || '检测失败', 'bad');
+    } finally {
+      btn.classList.remove('loading');
+      btn.innerHTML = old;
+      btn.disabled = Boolean(data && data.job && data.job.running);
+    }
+  }
+
+  async function loginExpired() {
+    const btn = $('btnLoginExpired');
+    if (btn.disabled) return;
+    const old = btn.innerHTML;
+    btn.classList.add('loading');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="btn-icon">✦</span> 检测并登录中…';
+    try {
+      const res = await api('/api/login', 'POST', { scope: 'expired' });
+      if (res.started) {
+        toast(`已开始自动重登: ${res.emails.join('、')}`, 'ok');
+      } else {
+        toast(res.message || '没有需要重新登录的账号', 'ok');
+      }
+    } catch (e) {
+      toast(e.message || '启动失败', 'bad');
+    } finally {
+      btn.classList.remove('loading');
+      btn.innerHTML = old;
+      btn.disabled = false;
+      setTimeout(pollOnce, 200);
+    }
+  }
+
+  async function loginOne(email) {
+    try {
+      const res = await api('/api/login', 'POST', { email });
+      if (res.started) toast(`已开始登录 ${email}`, 'ok');
+    } catch (e) {
+      toast(e.message || '启动失败', 'bad');
+    }
+    setTimeout(pollOnce, 200);
+  }
+
+  async function pollOnce() {
+    clearTimeout(pollTimer);
+    await poll();
+  }
+
+  function showAccountError(message) {
+    const el = $('accError');
+    el.textContent = message;
+    el.classList.remove('hidden');
+  }
+
+  function openAccountModal(mode, acc) {
+    const isAdd = mode === 'add';
+    $('accMode').value = isAdd ? 'add' : 'update';
+    $('accOriginalEmail').value = acc ? acc.email : '';
+    $('accountModalTitle').textContent = isAdd ? '添加账号' : '编辑账号';
+    $('accEmail').value = acc ? acc.email : '';
+    $('accPassword').value = '';
+    $('accTotp').value = '';
+    $('accPassword').required = isAdd;
+    $('accTotp').required = isAdd;
+    $('accPassword').placeholder = isAdd ? '登录密码' : '留空则保持原密码不变';
+    const kindText = acc && acc.totpKind === '2fa.run' ? '2fa.run' : acc && acc.totpKind === 'secret' ? '本地密钥' : '未配置';
+    $('accTotp').placeholder =
+      isAdd ? 'https://2fa.run/2fa/xxxx 或 Base32 密钥' : `留空保持原 2FA（当前：${kindText}）`;
+    $('accHint').textContent =
+      isAdd
+        ? '支持 2fa.run 链接、裸 token 或 Base32 密钥；无需填写短信接码。'
+        : '邮箱可修改；密码和 2FA 留空表示保持原值。支持 2fa.run 链接、裸 token 或 Base32 密钥。';
+    $('accError').classList.add('hidden');
+    $('accError').textContent = '';
+    $('accSubmit').disabled = false;
+    $('accSubmit').textContent = isAdd ? '添加' : '保存';
+    $('accountModal').classList.remove('hidden');
+    setTimeout(() => $('accEmail').focus(), 30);
+  }
+
+  function closeAccountModal() {
+    $('accountModal').classList.add('hidden');
+  }
+
+  async function submitAccountForm(ev) {
+    ev.preventDefault();
+    const mode = $('accMode').value;
+    const body = {
+      mode,
+      email: $('accEmail').value.trim(),
+      originalEmail: $('accOriginalEmail').value,
+      password: $('accPassword').value,
+      totp: $('accTotp').value.trim(),
+    };
+    if (!body.email) {
+      showAccountError('请填写邮箱');
+      return;
+    }
+    if (mode === 'add' && !body.password) {
+      showAccountError('请填写密码');
+      return;
+    }
+    if (mode === 'add' && !body.totp) {
+      showAccountError('请填写 2FA（2fa.run 链接或 Base32 密钥）');
+      return;
+    }
+    $('accError').classList.add('hidden');
+    const btn = $('accSubmit');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    try {
+      const res = await api('/api/accounts', 'POST', body);
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      closeAccountModal();
+      toast(mode === 'add' ? `已添加账号 ${body.email}` : `已更新账号 ${body.email}`, 'ok');
+    } catch (e) {
+      showAccountError(e.message || '保存失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
+  function askDeleteAccount(email) {
+    pendingDeleteEmail = email;
+    $('confirmText').innerHTML = `确定要从账号配置中移除 <strong>${escapeHtml(email)}</strong> 吗？`;
+    $('confirmModal').classList.remove('hidden');
+  }
+
+  function closeConfirmModal() {
+    pendingDeleteEmail = '';
+    $('confirmModal').classList.add('hidden');
+  }
+
+  async function confirmDeleteAccount() {
+    const email = pendingDeleteEmail;
+    if (!email) return;
+    const btn = $('confirmOk');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '移除中…';
+    try {
+      const res = await api('/api/accounts/delete', 'POST', { email });
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      closeConfirmModal();
+      toast(`已移除账号 ${email}`, 'ok');
+    } catch (e) {
+      closeConfirmModal();
+      toast(e.message || '移除失败', 'bad');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
+  function bind() {
+    $('btnRefresh').addEventListener('click', refreshStatus);
+    $('btnLoginExpired').addEventListener('click', loginExpired);
+
+    $('accounts').addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-login]')) {
+        const target = ev.target.closest('[data-login]');
+        if (!target.disabled) loginOne(target.getAttribute('data-login'));
+        return;
+      }
+      if (ev.target.closest('[data-edit]')) {
+        const target = ev.target.closest('[data-edit]');
+        if (target.disabled) return;
+        const email = target.getAttribute('data-edit');
+        const acc = data && (data.accounts || []).find((a) => a.email.toLowerCase() === email.toLowerCase());
+        if (acc) openAccountModal('edit', acc);
+        return;
+      }
+      if (ev.target.closest('[data-delete]')) {
+        const target = ev.target.closest('[data-delete]');
+        if (target.disabled) return;
+        askDeleteAccount(target.getAttribute('data-delete'));
+      }
+    });
+
+    $('btnAddAccount').addEventListener('click', () => {
+      if ($('btnAddAccount').disabled) return;
+      openAccountModal('add', null);
+    });
+    $('accountForm').addEventListener('submit', submitAccountForm);
+    $('accCancel').addEventListener('click', closeAccountModal);
+    $('accountModalClose').addEventListener('click', closeAccountModal);
+    $('accountModal').addEventListener('click', (ev) => {
+      if (ev.target === $('accountModal')) closeAccountModal();
+    });
+
+    $('confirmCancel').addEventListener('click', closeConfirmModal);
+    $('confirmClose').addEventListener('click', closeConfirmModal);
+    $('confirmModal').addEventListener('click', (ev) => {
+      if (ev.target === $('confirmModal')) closeConfirmModal();
+    });
+    $('confirmOk').addEventListener('click', confirmDeleteAccount);
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (!$('confirmModal').classList.contains('hidden')) closeConfirmModal();
+      else if (!$('accountModal').classList.contains('hidden')) closeAccountModal();
+    });
+
+    $('btnCancel').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/cancel', 'POST', {});
+        toast(res.ok ? '正在取消登录任务…' : res.message || '当前没有进行中的任务');
+      } catch (e) {
+        toast(e.message || '取消失败', 'bad');
+      }
+    });
+
+    $('btnClearLogs').addEventListener('click', () => {
+      logsHiddenBefore = Date.now() + 1;
+      lastLogKey = '';
+      renderLogs(data ? data.logs : []);
+    });
+
+    $('showBrowser').addEventListener('change', async (ev) => {
+      const checked = ev.target.checked;
+      try {
+        const res = await api('/api/settings', 'POST', { showBrowser: checked });
+        if (res.state) data = res.state;
+        render();
+        toast(checked ? '已开启：登录时显示浏览器窗口' : '已关闭：登录时离屏运行浏览器', 'ok');
+      } catch (e) {
+        ev.target.checked = !checked;
+        toast(e.message || '保存设置失败', 'bad');
+      }
+    });
+  }
+
+  bind();
+  poll();
+})();

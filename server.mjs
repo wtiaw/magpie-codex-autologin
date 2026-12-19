@@ -1,0 +1,536 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { PROJECT_ROOT, loadConfig, saveConfig } from './src/config.mjs';
+import {
+  loadAccountsStore,
+  ensureAccountsStore,
+  upsertAccount,
+  removeAccount,
+} from './src/credentials.mjs';
+import {
+  getMagpieRuntime,
+  readLogins,
+  readAlerts,
+  refreshAccounts,
+  getAccountsJson,
+  buildStatuses,
+} from './src/magpie.mjs';
+import { LoginRunner } from './src/login.mjs';
+
+const cliArgs = process.argv.slice(2);
+const noOpen = cliArgs.includes('--no-open') || process.env.NO_OPEN === '1';
+const portArgIdx = cliArgs.indexOf('--port');
+let cfg = loadConfig(portArgIdx >= 0 ? { port: Number(cliArgs[portArgIdx + 1]) || 18321 } : {});
+
+const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
+const MAX_LOGS = 400;
+
+const state = {
+  logs: [],
+  job: {
+    running: false,
+    emails: [],
+    currentEmail: '',
+    step: '',
+    message: '',
+    startedAt: 0,
+    finishedAt: 0,
+    ok: null,
+    results: [],
+  },
+  refreshFailed: new Map(),
+  refreshInfo: { at: 0, failed: [], summary: '' },
+  cliAccounts: [],
+  runtime: null,
+  runtimeAt: 0,
+  refreshPromise: null,
+  starting: false,
+  runner: null,
+  actualPort: cfg.port,
+};
+
+function addLog(text, level = 'info') {
+  const line = { time: Date.now(), level, text: String(text) };
+  state.logs.push(line);
+  if (state.logs.length > MAX_LOGS) state.logs.splice(0, state.logs.length - MAX_LOGS);
+  if (!isServerMode) {
+    const tag = level === 'error' ? 'ERR' : level === 'warn' ? 'WRN' : level === 'success' ? 'OK ' : '   ';
+    console.log(`[${new Date(line.time).toLocaleTimeString()}] ${tag} ${line.text}`);
+  }
+}
+
+let isServerMode = true;
+
+async function updateRuntime() {
+  state.runtime = await getMagpieRuntime(cfg);
+  state.runtimeAt = Date.now();
+  return state.runtime;
+}
+
+async function refreshStatus() {
+  if (state.refreshPromise) return state.refreshPromise;
+  if (state.job.running) return null;
+  state.refreshPromise = (async () => {
+    await updateRuntime();
+    addLog('正在运行 magpie accounts refresh 检测各账号登录状态…', 'info');
+    const res = await refreshAccounts(cfg);
+    const failed = new Map(res.failed);
+    state.refreshFailed = failed;
+    state.refreshInfo = {
+      at: Date.now(),
+      failed: [...failed.keys()],
+      summary: res.summary || (failed.size ? `${failed.size} 个账号需要重新登录` : '所有账号登录状态正常'),
+    };
+    state.cliAccounts = await getAccountsJson(cfg);
+    if (res.spawnError) {
+      addLog(`无法调用 magpie CLI: ${(res.stderr || '').slice(0, 200)}`, 'error');
+    } else if (failed.size) {
+      addLog(`检测完成: ${failed.size} 个账号登录已失效 → ${[...failed.keys()].join(', ')}`, 'warn');
+    } else {
+      addLog('检测完成: 所有 Codex 账号登录状态正常', 'success');
+    }
+    return res;
+  })();
+  try {
+    return await state.refreshPromise;
+  } catch (e) {
+    addLog('检测登录状态失败: ' + (e.message || e), 'error');
+    return null;
+  } finally {
+    state.refreshPromise = null;
+  }
+}
+
+function collectState() {
+  const credentials = loadAccountsStore(cfg);
+  const logins = readLogins(cfg);
+  const alerts = readAlerts(cfg);
+  const { accounts, extraCodexAccounts } = buildStatuses({
+    credentials,
+    logins,
+    alerts,
+    refreshFailed: state.refreshFailed,
+    cliAccounts: state.cliAccounts,
+  });
+  return {
+    now: Date.now(),
+    credentials: {
+      filePath: credentials.filePath,
+      exists: credentials.exists,
+      errors: credentials.errors,
+      total: credentials.accounts.length,
+    },
+    accounts,
+    extraCodexAccounts,
+    magpie: state.runtime || { running: false, url: '', version: '' },
+    job: { ...state.job, results: [...state.job.results] },
+    logs: state.logs.slice(-250),
+    lastRefresh: state.refreshInfo,
+    settings: {
+      showBrowser: cfg.showBrowser,
+      credentialsPath: cfg.credentialsPath,
+      magpieExe: cfg.magpieExe,
+      proxy: cfg.proxy,
+      port: state.actualPort,
+    },
+  };
+}
+
+async function runLoginJob(emails) {
+  const creds = loadAccountsStore(cfg);
+  const targets = [];
+  for (const email of emails) {
+    const acc = creds.accounts.find((a) => a.emailLower === String(email).toLowerCase());
+    if (acc) targets.push(acc);
+    else addLog(`账号配置中找不到账号 ${email}，跳过`, 'warn');
+  }
+  if (!targets.length) {
+    addLog('没有可登录的目标账号', 'warn');
+    return [];
+  }
+  if (state.job.running) {
+    addLog('已有登录任务正在进行中，忽略新的请求', 'warn');
+    return [];
+  }
+
+  state.job = {
+    running: true,
+    emails: targets.map((a) => a.email),
+    currentEmail: '',
+    step: 'starting',
+    message: '任务启动…',
+    startedAt: Date.now(),
+    finishedAt: 0,
+    ok: null,
+    results: [],
+  };
+
+  const runner = new LoginRunner(cfg, {
+    log: (text, level) => addLog(text, level),
+    onStep: (step, message) => {
+      state.job.step = step;
+      state.job.message = message;
+    },
+    showBrowser: cfg.showBrowser,
+  });
+  state.runner = runner;
+  addLog('======== 开始自动登录任务 ========', 'info');
+
+  try {
+    for (const acc of targets) {
+      if (runner.cancelRequested) break;
+      state.job.currentEmail = acc.email;
+      state.job.step = 'preparing';
+      state.job.message = `准备登录 ${acc.email}…`;
+      addLog(`-------- 开始处理 ${acc.email} --------`, 'info');
+      const result = await runner.loginAccount(acc);
+      state.job.results.push(result);
+      if (result.ok) state.refreshFailed.delete(acc.emailLower);
+      if (runner.cancelRequested) break;
+    }
+    const cancelled = runner.cancelRequested;
+    const allOk = !cancelled && state.job.results.length === targets.length && state.job.results.every((r) => r.ok);
+    state.job.ok = allOk;
+    state.job.step = 'finished';
+    state.job.message = cancelled
+      ? '任务已取消'
+      : allOk
+        ? `全部 ${targets.length} 个账号登录成功`
+        : '部分账号登录失败，请查看日志';
+    addLog(`======== 任务结束: ${state.job.message} ========`, allOk ? 'success' : 'warn');
+  } catch (e) {
+    state.job.ok = false;
+    state.job.step = 'finished';
+    state.job.message = '任务异常: ' + (e.message || e);
+    addLog('任务异常: ' + (e.message || e), 'error');
+  } finally {
+    state.job.running = false;
+    state.job.finishedAt = Date.now();
+    state.runner = null;
+    await runner.close().catch(() => {});
+    // Keep local view fresh immediately.
+    state.cliAccounts = await getAccountsJson(cfg).catch(() => state.cliAccounts);
+  }
+  return state.job.results;
+}
+
+async function startExpiredJob() {
+  if (state.job.running || state.starting) {
+    return { error: '已有登录任务正在进行中', status: 409 };
+  }
+  state.starting = true;
+  try {
+    await refreshStatus();
+    const credentials = loadAccountsStore(cfg);
+    const { accounts } = buildStatuses({
+      credentials,
+      logins: readLogins(cfg),
+      alerts: readAlerts(cfg),
+      refreshFailed: state.refreshFailed,
+      cliAccounts: state.cliAccounts,
+    });
+    const targets = accounts.filter((a) => a.status === 'expired' || a.status === 'not_added').map((a) => a.email);
+    if (!targets.length) {
+      addLog('没有检测到需要重新登录的账号 🎉', 'success');
+      return { started: false, emails: [], message: '没有需要重新登录的账号' };
+    }
+    addLog(`待重登账号 (${targets.length}): ${targets.join(', ')}`, 'info');
+    runLoginJob(targets).catch((e) => addLog('登录任务异常: ' + (e.message || e), 'error'));
+    return { started: true, emails: targets };
+  } finally {
+    state.starting = false;
+  }
+}
+
+async function startSingleJob(email) {
+  if (state.job.running || state.starting) {
+    return { error: '已有登录任务正在进行中', status: 409 };
+  }
+  const creds = loadAccountsStore(cfg);
+  const acc = creds.accounts.find((a) => a.emailLower === String(email || '').toLowerCase());
+  if (!acc) return { error: '账号配置中找不到该账号', status: 404 };
+  runLoginJob([acc.email]).catch((e) => addLog('登录任务异常: ' + (e.message || e), 'error'));
+  return { started: true, emails: [acc.email] };
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (d) => {
+      raw += d;
+      if (raw.length > 1024 * 1024) req.destroy();
+    });
+    req.on('end', () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+const STATIC_FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/index.html': ['index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+  '/style.css': ['style.css', 'text/css; charset=utf-8'],
+};
+
+async function handleRequest(req, res) {
+  try {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && STATIC_FILES[url.pathname]) {
+      const [file, type] = STATIC_FILES[url.pathname];
+      const full = path.join(PUBLIC_DIR, file);
+      const data = await fs.promises.readFile(full);
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+      res.end(data);
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/state') {
+      if (!state.runtime || Date.now() - state.runtimeAt > 5000) {
+        await updateRuntime().catch(() => {});
+      }
+      sendJson(res, 200, collectState());
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/refresh') {
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请稍后再检测' });
+        return;
+      }
+      await refreshStatus();
+      sendJson(res, 200, { ok: true, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/login') {
+      const body = await readBody(req);
+      if (body.scope === 'expired') {
+        const r = await startExpiredJob();
+        if (r.error) {
+          sendJson(res, r.status || 400, { error: r.error });
+          return;
+        }
+        sendJson(res, 200, r);
+        return;
+      }
+      if (body.email) {
+        const r = await startSingleJob(body.email);
+        if (r.error) {
+          sendJson(res, r.status || 400, { error: r.error });
+          return;
+        }
+        sendJson(res, 200, r);
+        return;
+      }
+      sendJson(res, 400, { error: '缺少 email 或 scope=expired' });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts') {
+      const body = await readBody(req);
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再修改账号' });
+        return;
+      }
+      const mode = body.mode === 'update' ? 'update' : 'add';
+      const result = upsertAccount(cfg, {
+        mode,
+        email: body.email,
+        originalEmail: body.originalEmail,
+        password: body.password,
+        totp: body.totp,
+      });
+      if (!result.ok) {
+        sendJson(res, result.status || 400, { error: result.error || '保存失败' });
+        return;
+      }
+      const oldEmail = String(result.previousEmail || '').toLowerCase();
+      if (oldEmail && oldEmail !== result.email.toLowerCase()) {
+        state.refreshFailed.delete(oldEmail);
+      }
+      addLog(
+        mode === 'update' ? `GUI 已更新账号配置: ${result.email}` : `GUI 已添加账号: ${result.email}`,
+        'success',
+      );
+      sendJson(res, 200, { ok: true, action: result.action, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/delete') {
+      const body = await readBody(req);
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再修改账号' });
+        return;
+      }
+      const result = removeAccount(cfg, body.email);
+      if (!result.ok) {
+        sendJson(res, result.status || 400, { error: result.error || '移除失败' });
+        return;
+      }
+      state.refreshFailed.delete(String(body.email || '').trim().toLowerCase());
+      addLog(`GUI 已从账号配置中移除: ${result.email}（不影响 magpie 中已登录的账号）`, 'info');
+      sendJson(res, 200, { ok: true, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/settings') {
+      const body = await readBody(req);
+      const patch = {};
+      if (typeof body.showBrowser === 'boolean') patch.showBrowser = body.showBrowser;
+      if (Object.keys(patch).length) {
+        saveConfig(patch);
+        cfg = loadConfig(patch);
+        addLog(`设置已更新: ${patch.showBrowser ? '登录时显示浏览器窗口' : '登录时离屏运行浏览器（不占用鼠标）'}`, 'info');
+      }
+      sendJson(res, 200, { ok: true, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/cancel') {
+      if (state.runner && state.job.running) {
+        addLog('收到取消请求，正在停止当前登录任务…', 'warn');
+        state.runner.cancel().catch(() => {});
+        sendJson(res, 200, { ok: true });
+      } else {
+        sendJson(res, 200, { ok: false, message: '当前没有进行中的任务' });
+      }
+      return;
+    }
+    sendJson(res, 404, { error: 'not found' });
+  } catch (e) {
+    sendJson(res, 500, { error: String(e.message || e) });
+  }
+}
+
+function listenOn(port) {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer((req, res) => {
+      handleRequest(req, res).catch((e) => {
+        try {
+          sendJson(res, 500, { error: String(e.message || e) });
+        } catch {
+          // ignore
+        }
+      });
+    });
+    srv.once('error', reject);
+    srv.listen(port, '127.0.0.1', () => resolve(srv));
+  });
+}
+
+function openInBrowser(url) {
+  if (noOpen) return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function main() {
+  let storeInfo = null;
+  try {
+    storeInfo = ensureAccountsStore(cfg);
+  } catch (e) {
+    console.error('初始化账号配置失败:', e.message || e);
+  }
+  let port = Number(cfg.port) || 18321;
+  let server = null;
+  let lastErr = null;
+  for (let i = 0; i < 12; i++) {
+    try {
+      server = await listenOn(port);
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (e.code === 'EADDRINUSE') {
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/api/state`, { signal: AbortSignal.timeout(1500) });
+          if (r.ok) {
+            const info = await r.json();
+            if (info && info.settings && info.settings.port === port) {
+              console.log(`Magpie Codex 自动重登 GUI 已在运行: http://127.0.0.1:${port}`);
+              openInBrowser(`http://127.0.0.1:${port}`);
+              return;
+            }
+          }
+        } catch {
+          // not our server
+        }
+      }
+      port += 1;
+    }
+  }
+  if (!server) throw lastErr || new Error('无法启动 GUI 服务');
+
+  state.actualPort = port;
+  isServerMode = true;
+  const url = `http://127.0.0.1:${port}`;
+  console.log(`\nMagpie Codex 自动重登 GUI 已启动: ${url}`);
+  console.log(`凭据文件: ${cfg.credentialsPath}`);
+  console.log(`magpie: ${cfg.magpieExe}`);
+  console.log('按 Ctrl+C 可退出\n');
+  addLog(`GUI 服务已启动: ${url}`, 'success');
+  if (storeInfo && storeInfo.migrated) {
+    addLog(`已从 ${storeInfo.migratedFrom} 导入 ${storeInfo.accounts.length} 个账号到 GUI 账号配置`, 'success');
+  } else if (storeInfo && storeInfo.errors && storeInfo.errors.length) {
+    addLog(`账号配置提示: ${storeInfo.errors.join('；')}`, 'warn');
+  }
+  openInBrowser(url);
+
+  // Initial status check in the background.
+  (async () => {
+    await updateRuntime().catch(() => {});
+    if (state.runtime && !state.runtime.running) {
+      addLog('未检测到正在运行的 magpie，请先启动 magpie', 'warn');
+    } else {
+      addLog(`已连接 magpie ${state.runtime?.version || ''}（${state.runtime?.url || ''}）`, 'success');
+    }
+    await refreshStatus();
+  })().catch(() => {});
+
+  const shutdown = async () => {
+    try {
+      if (state.runner) await state.runner.cancel().catch(() => {});
+    } catch {
+      // ignore
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  const parentPid = Number(process.env.CODEX_AUTOLOGIN_PARENT_PID || 0);
+  if (parentPid > 0) {
+    const watchdog = setInterval(() => {
+      try {
+        process.kill(parentPid, 0);
+      } catch {
+        clearInterval(watchdog);
+        shutdown();
+      }
+    }, 3000);
+  }
+}
+
+main().catch((e) => {
+  console.error('启动失败:', e.message || e);
+  process.exit(1);
+});

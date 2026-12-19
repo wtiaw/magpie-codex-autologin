@@ -1,0 +1,345 @@
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { magpiePaths } from './config.mjs';
+import { publicAccount } from './credentials.mjs';
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+export function readLogins(cfg) {
+  const p = magpiePaths(cfg);
+  const data = readJson(p.logins, []);
+  return Array.isArray(data) ? data : [];
+}
+
+export function readAlerts(cfg) {
+  const p = magpiePaths(cfg);
+  return readJson(p.alerts, {}) || {};
+}
+
+export async function getMagpieRuntime(cfg) {
+  const p = magpiePaths(cfg);
+  const gw = readJson(p.gateway, null);
+  let url = gw && gw.addr ? `http://${gw.addr}` : 'http://127.0.0.1:3425';
+  try {
+    const res = await fetch(url + '/', { signal: AbortSignal.timeout(2000) });
+    if (res.ok) {
+      const info = await res.json();
+      if (info && info.name === 'magpie') {
+        return {
+          running: true,
+          url,
+          version: info.version || gw?.version || '',
+          pid: info.pid || gw?.pid || 0,
+          role: info.serves || gw?.role || '',
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { running: false, url, version: gw?.version || '', pid: gw?.pid || 0, role: gw?.role || '' };
+}
+
+export function runMagpie(cfg, args, { timeoutMs = 60000, input } = {}) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let child;
+    try {
+      child = spawn(cfg.magpieExe, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    } catch (e) {
+      resolve({ code: -1, stdout: '', stderr: String(e.message || e), timedOut: false, spawnError: true });
+      return;
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ code: -1, stdout, stderr: stderr + String(e.message || e), timedOut, spawnError: true });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr, timedOut });
+    });
+    if (input != null) {
+      try {
+        child.stdin.write(input);
+        child.stdin.end();
+      } catch {
+        // ignore
+      }
+    } else {
+      try {
+        child.stdin.end();
+      } catch {
+        // ignore
+      }
+    }
+  });
+}
+
+export function parseRefreshOutput(output) {
+  const renewed = new Set();
+  const failed = new Map();
+  const ok = new Set();
+  let summary = '';
+  for (const rawLine of String(output || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(/^([✓✔✗✘·•])\s+codex\s+(\S+@\S+)\s*(.*)$/);
+    if (m) {
+      const symbol = m[1];
+      const email = m[2].toLowerCase();
+      const rest = m[3].trim();
+      if (symbol === '✗' || symbol === '✘') failed.set(email, rest || '登录已失效');
+      else if (symbol === '✓' || symbol === '✔') renewed.add(email);
+      else ok.add(email);
+    } else if (/^magpie:/i.test(line)) {
+      summary = line;
+    }
+  }
+  return { renewed, failed, ok, summary };
+}
+
+export async function refreshAccounts(cfg) {
+  const res = await runMagpie(cfg, ['accounts', 'refresh'], { timeoutMs: 120000 });
+  const output = (res.stdout + '\n' + res.stderr).trim();
+  const parsed = parseRefreshOutput(output);
+  return { ...res, output, ...parsed };
+}
+
+export async function getAccountsJson(cfg) {
+  const res = await runMagpie(cfg, ['accounts', 'codex', '--json'], { timeoutMs: 30000 });
+  const text = (res.stdout || '').trim();
+  const start = text.indexOf('[');
+  const end = text.lastIndexOf(']');
+  if (start >= 0 && end > start) {
+    try {
+      const arr = JSON.parse(text.slice(start, end + 1));
+      if (Array.isArray(arr)) return arr;
+    } catch {
+      // ignore
+    }
+  }
+  return [];
+}
+
+export function buildStatuses({ credentials, logins, alerts, refreshFailed = new Map(), cliAccounts = [] }) {
+  const loginMap = new Map();
+  for (const e of logins) {
+    if (e && e.agent === 'codex' && e.user) loginMap.set(String(e.user).toLowerCase(), e);
+  }
+  const cliMap = new Map();
+  for (const a of cliAccounts) {
+    if (a && a.user) cliMap.set(String(a.user).toLowerCase(), a);
+  }
+  const accounts = credentials.accounts.map((acc) => {
+    const emailLower = acc.emailLower;
+    const entry = loginMap.get(emailLower);
+    const cli = cliMap.get(emailLower);
+    let status = 'ok';
+    let message = '';
+    if (!entry) {
+      status = 'not_added';
+      message = 'magpie 中尚未添加该账号';
+    } else if (entry.lapsed) {
+      status = 'expired';
+      message = String(entry.lapsed);
+    } else if (entry.refused) {
+      status = 'expired';
+      message = '登录已被拒绝: ' + String(entry.refused);
+    } else if (refreshFailed && refreshFailed.has(emailLower)) {
+      status = 'expired';
+      message = refreshFailed.get(emailLower) || '登录已失效';
+    }
+    return {
+      ...publicAccount(acc),
+      status,
+      message,
+      plan: cli?.plan || entry?.plan || '',
+      windows: Array.isArray(cli?.windows) ? cli.windows : [],
+      on: entry?.on !== false,
+      seen: entry?.seen || '',
+      lastRefresh: entry?.auth?.last_refresh || '',
+      inMagpie: Boolean(entry),
+    };
+  });
+
+  const credEmails = new Set(credentials.accounts.map((a) => a.emailLower));
+  const extraCodexAccounts = logins
+    .filter((e) => e && e.agent === 'codex' && e.user && !credEmails.has(String(e.user).toLowerCase()))
+    .map((e) => ({ email: e.user, plan: e.plan || '', lapsed: Boolean(e.lapsed) }));
+
+  return { accounts, extraCodexAccounts };
+}
+
+export function startAddCodex(cfg, { onOutput = () => {}, env } = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(cfg.magpieExe, ['accounts', 'add', 'codex'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: env ? { ...process.env, ...env } : process.env,
+      });
+    } catch (e) {
+      reject(new Error('无法启动 magpie: ' + e.message));
+      return;
+    }
+
+    let output = '';
+    let url = '';
+    let resolved = false;
+    let exited = false;
+    let finalResult = null;
+    const exitWaiters = [];
+    let outPending = '';
+    let errPending = '';
+
+    const emitLines = (chunk, isErr) => {
+      let pending = isErr ? errPending : outPending;
+      pending += chunk;
+      const parts = pending.split(/\r?\n/);
+      pending = parts.pop() || '';
+      if (isErr) errPending = pending;
+      else outPending = pending;
+      for (const line of parts) {
+        const t = line.trim();
+        if (t) onOutput(t, isErr ? 'stderr' : 'stdout');
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (!resolved) {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+        reject(new Error('等待 magpie 登录链接超时: ' + output.slice(0, 300)));
+      }
+    }, 25000);
+
+    const session = {
+      get url() {
+        return url;
+      },
+      get exited() {
+        return exited;
+      },
+      get output() {
+        return output;
+      },
+      submitCallback(callbackUrl) {
+        if (exited) return false;
+        try {
+          child.stdin.write(String(callbackUrl).trim() + '\n');
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      waitDone(timeoutMs = 60000) {
+        if (finalResult) return Promise.resolve(finalResult);
+        return new Promise((resolveDone) => {
+          let done = false;
+          const t = setTimeout(() => {
+            if (done) return;
+            done = true;
+            resolveDone({ ok: false, timeout: true, code: null, output, addedEmail: '' });
+          }, timeoutMs);
+          exitWaiters.push((r) => {
+            if (done) return;
+            done = true;
+            clearTimeout(t);
+            resolveDone(r);
+          });
+        });
+      },
+      kill() {
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      },
+    };
+
+    const finish = (code, signal) => {
+      exited = true;
+      if (outPending.trim()) onOutput(outPending.trim(), 'stdout');
+      if (errPending.trim()) onOutput(errPending.trim(), 'stderr');
+      const addedMatch =
+        output.match(/(?:✓|✔)\s*added\s+(\S+@\S+)/i) ||
+        output.match(/(?:✓|✔)\s*codex\s+is signed in as\s+(\S+@\S+)/i) ||
+        output.match(/\b(?:added|signed in as)\s+(\S+@\S+)/i);
+      const ok = code === 0 && (Boolean(addedMatch) || /(?:^|\n)\s*[✓✔]/m.test(output));
+      finalResult = {
+        ok,
+        code,
+        signal,
+        output,
+        addedEmail: addedMatch ? addedMatch[1].replace(/[.,;:]+$/, '') : '',
+      };
+      for (const w of exitWaiters) w(finalResult);
+    };
+
+    child.stdout.on('data', (d) => {
+      const s = d.toString();
+      output += s;
+      emitLines(s, false);
+      if (!url) {
+        const m = output.match(/https:\/\/auth\.openai\.com\/oauth\/authorize\?\S+/);
+        if (m) {
+          url = m[0];
+          if (!resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            resolve(session);
+          }
+        }
+      }
+    });
+    child.stderr.on('data', (d) => {
+      const s = d.toString();
+      output += s;
+      emitLines(s, true);
+    });
+    child.on('error', (err) => {
+      if (!resolved) {
+        clearTimeout(timer);
+        reject(new Error('magpie 启动失败: ' + err.message));
+      } else {
+        finalResult = finalResult || { ok: false, code: -1, output: output + String(err.message), addedEmail: '' };
+        for (const w of exitWaiters) w(finalResult);
+      }
+    });
+    child.on('close', (code, signal) => {
+      finish(code, signal);
+      if (!resolved) {
+        clearTimeout(timer);
+        reject(new Error('magpie accounts add codex 未输出登录链接: ' + output.slice(0, 400)));
+      }
+    });
+  });
+}

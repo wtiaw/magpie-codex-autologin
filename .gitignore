@@ -1,0 +1,25 @@
+# 依赖与构建产物
+node_modules/
+dist/
+dist-*/
+desktop/bin/
+desktop/obj/
+desktop/Resources/payload.zip
+*.exe
+*.pdb
+*.user
+
+# 本地配置、账号数据与日志（包含敏感信息，不要提交）
+config.json
+accounts.json
+logs/
+server.log
+*.tmp-*
+payload.zip.tmp
+
+# 编辑器与系统文件
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
