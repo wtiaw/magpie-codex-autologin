@@ -158,7 +158,6 @@ export function publicAccount(account) {
     lineNumber: account.lineNumber,
     hasPassword: Boolean(account.password),
     hasTotp: account.totpKind !== 'none',
-    totpKind: account.totpKind,
     hasSms: Boolean(account.smsUrl),
     hasPhone: Boolean(account.phone),
     phoneMasked: account.phone ? account.phone.replace(/\d(?=\d{4})/g, '*') : '',

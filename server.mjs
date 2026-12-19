@@ -391,7 +391,7 @@ async function handleRequest(req, res) {
       if (Object.keys(patch).length) {
         saveConfig(patch);
         cfg = loadConfig(patch);
-        addLog(`设置已更新: ${patch.showBrowser ? '登录时显示浏览器窗口' : '登录时离屏运行浏览器（不占用鼠标）'}`, 'info');
+        addLog(`设置已更新: ${patch.showBrowser ? '登录时显示浏览器窗口' : '登录时无头运行浏览器（不显示任何窗口）'}`, 'info');
       }
       sendJson(res, 200, { ok: true, state: collectState() });
       return;

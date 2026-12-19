@@ -105,11 +105,9 @@
     const isBusy = job && job.running;
     const isActive = isBusy && job.currentEmail && job.currentEmail.toLowerCase() === acc.email.toLowerCase();
     const totpBadge =
-      acc.totpKind === '2fa.run'
-        ? '<span class="badge badge-blue">2FA · 2fa.run</span>'
-        : acc.totpKind === 'secret'
-          ? '<span class="badge badge-blue">2FA · 本地密钥</span>'
-          : '<span class="badge badge-line">无 2FA</span>';
+      acc.hasTotp
+        ? '<span class="badge badge-blue">2FA</span>'
+        : '<span class="badge badge-line">无 2FA</span>';
     const planBadge = acc.plan ? `<span class="badge badge-orange">${escapeHtml(acc.plan)}</span>` : '';
     const msg = acc.message
       ? `<div class="acc-message ${acc.status === 'expired' ? 'bad' : ''}" title="${escapeHtml(acc.message)}">${escapeHtml(acc.message)}</div>`
@@ -225,7 +223,7 @@
       warnings.push('未检测到正在运行的 magpie，请先打开 magpie 再执行自动重登。');
     }
     if (job.running && data.settings && !data.settings.showBrowser) {
-      warnings.push('登录正在离屏浏览器中运行（不会占用鼠标）；若长时间停在 Cloudflare 验证，可勾选右上角「显示登录浏览器」后重试。');
+      warnings.push('登录正在无头浏览器中运行（不显示任何窗口，也不占用鼠标）；若长时间停在 Cloudflare 验证，可勾选右上角「显示登录浏览器」后重试。');
     }
     $('warnings').innerHTML = warnings.map((w) => `<div class="warning-item">${escapeHtml(w)}</div>`).join('');
 
@@ -362,13 +360,12 @@
     $('accPassword').required = isAdd;
     $('accTotp').required = isAdd;
     $('accPassword').placeholder = isAdd ? '登录密码' : '留空则保持原密码不变';
-    const kindText = acc && acc.totpKind === '2fa.run' ? '2fa.run' : acc && acc.totpKind === 'secret' ? '本地密钥' : '未配置';
     $('accTotp').placeholder =
-      isAdd ? 'https://2fa.run/2fa/xxxx 或 Base32 密钥' : `留空保持原 2FA（当前：${kindText}）`;
+      isAdd ? 'https://2fa.run/2fa/xxxx 或 Base32 密钥' : '留空保持原 2FA（已配置）';
     $('accHint').textContent =
       isAdd
-        ? '支持 2fa.run 链接、裸 token 或 Base32 密钥；无需填写短信接码。'
-        : '邮箱可修改；密码和 2FA 留空表示保持原值。支持 2fa.run 链接、裸 token 或 Base32 密钥。';
+        ? '支持 2fa.run 链接、裸 token 或 Base32 密钥，本质都是 TOTP；无需填写短信接码。'
+        : '邮箱可修改；密码和 2FA 留空表示保持原值。2fa.run 链接与 Base32 密钥本质都是 TOTP。';
     $('accError').classList.add('hidden');
     $('accError').textContent = '';
     $('accSubmit').disabled = false;
@@ -529,7 +526,7 @@
         const res = await api('/api/settings', 'POST', { showBrowser: checked });
         if (res.state) data = res.state;
         render();
-        toast(checked ? '已开启：登录时显示浏览器窗口' : '已关闭：登录时离屏运行浏览器', 'ok');
+        toast(checked ? '已开启：登录时显示浏览器窗口' : '已关闭：登录时无头运行，不显示窗口', 'ok');
       } catch (e) {
         ev.target.checked = !checked;
         toast(e.message || '保存设置失败', 'bad');

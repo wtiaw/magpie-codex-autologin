@@ -25,7 +25,7 @@
         </div>
         <div class="top-actions">
           <span id="magpieStatus" class="pill pill-muted">正在检测 magpie…</span>
-          <label class="switch" title="开启后登录时会显示 Chrome 窗口；默认离屏运行，不占用桌面">
+          <label class="switch" title="默认使用无头 Chrome，不显示任何浏览器窗口；开启后会显示浏览器窗口，便于处理 Cloudflare/短信验证">
             <input type="checkbox" id="showBrowser" />
             <span class="switch-track"></span>
             <span class="switch-label">显示登录浏览器</span>
@@ -131,8 +131,8 @@
             <input id="accPassword" type="password" placeholder="登录密码" autocomplete="new-password" />
           </label>
           <label class="field">
-            <span>2FA（2fa.run 链接或 Base32 密钥）</span>
-            <input id="accTotp" type="text" placeholder="https://2fa.run/2fa/xxxx 或 Base32 密钥" autocomplete="off" spellcheck="false" />
+            <span>2FA</span>
+            <input id="accTotp" type="text" placeholder="粘贴 2fa.run 链接或 Base32 密钥（本质都是 TOTP）" autocomplete="off" spellcheck="false" />
           </label>
           <div id="accHint" class="form-hint"></div>
           <div id="accError" class="form-error hidden"></div>

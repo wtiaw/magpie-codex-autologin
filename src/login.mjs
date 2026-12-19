@@ -122,7 +122,7 @@ function errorScreenshotPath(email) {
 }
 
 // magpie accounts add 会在后台尝试用 BROWSER（或系统默认浏览器）打开授权链接；
-// 我们用内置离屏 Chrome 接管登录，所以把 BROWSER 指向一个静默退出的占位程序，
+// 我们用内置无头 Chrome 接管登录，所以把 BROWSER 指向一个静默退出的占位程序，
 // 避免用户桌面上弹出 ChatGPT 登录页。
 function resolveNoopBrowser(cfg) {
   const candidates = [
@@ -160,6 +160,8 @@ export class LoginRunner {
     this.proxy = cfg.proxy ? { server: cfg.proxy, bypass: 'localhost,127.0.0.1,::1' } : undefined;
     this.browser = null;
     this.browserName = '';
+    this.isHeadless = false;
+    this.loginUserAgent = '';
     this.totpCtx = null;
     this.totp = new TotpService({ getTotpContext: () => this.getTotpContext(), log: (m) => this.log(m) });
     this.addSession = null;
@@ -173,12 +175,12 @@ export class LoginRunner {
 
   async ensureBrowser() {
     if (this.browser) return this.browser;
+    const headless = !this.showBrowser;
     const baseArgs = ['--disable-blink-features=AutomationControlled'];
-    if (!this.showBrowser) {
-      baseArgs.push('--window-position=-32000,-32000', '--window-size=1280,900');
-    }
+    if (headless) baseArgs.push('--lang=en-US');
+    else baseArgs.push('--window-size=1280,900');
     const baseOpts = {
-      headless: false,
+      headless,
       args: baseArgs,
       ...(this.proxy ? { proxy: this.proxy } : {}),
     };
@@ -192,7 +194,24 @@ export class LoginRunner {
       try {
         this.browser = await chromium.launch({ ...baseOpts, ...extra });
         this.browserName = extra.channel || 'chromium';
-        this.log(`已启动 ${this.browserName} 浏览器（${this.showBrowser ? '显示窗口' : '离屏运行，不占用鼠标/桌面'}）`, 'debug');
+        this.isHeadless = headless;
+        if (headless) {
+          let major = '130';
+          try {
+            major = String(this.browser.version()).split('.')[0] || major;
+          } catch {
+            // ignore
+          }
+          const platformPart =
+            process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'Windows NT 10.0; Win64; x64';
+          this.loginUserAgent = `Mozilla/5.0 (${platformPart}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+        } else {
+          this.loginUserAgent = '';
+        }
+        this.log(
+          `已启动 ${this.browserName} 浏览器（${headless ? '无头模式，不显示任何浏览器窗口' : '显示窗口'}）`,
+          'debug',
+        );
         return this.browser;
       } catch (e) {
         errors.push(`${extra.channel || 'chromium'}: ${String(e.message || e).split('\n')[0]}`);
@@ -251,7 +270,7 @@ export class LoginRunner {
       this.onStep('requesting-url', '向 magpie 请求登录链接…');
       const noopBrowser = resolveNoopBrowser(this.cfg);
       if (noopBrowser) {
-        this.log(`[${email}] 已禁止 magpie 弹出系统默认浏览器，仅由离屏自动化浏览器完成登录`, 'debug');
+        this.log(`[${email}] 已禁止 magpie 弹出系统默认浏览器，仅由内置自动化浏览器完成登录`, 'debug');
       }
       add = await startAddCodex(this.cfg, {
         env: noopBrowser ? { BROWSER: noopBrowser } : undefined,
@@ -269,7 +288,19 @@ export class LoginRunner {
       this.log(`[${email}] 已获取授权链接，正在打开登录页…`);
       this.onStep('opening', '打开 OpenAI 登录页…');
 
-      ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US' });
+      const contextOptions = { viewport: { width: 1280, height: 900 }, locale: 'en-US' };
+      if (this.isHeadless && this.loginUserAgent) contextOptions.userAgent = this.loginUserAgent;
+      ctx = await browser.newContext(contextOptions);
+      await ctx.addInitScript(() => {
+        try {
+          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+          Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+          Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+          Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+        } catch {
+          // ignore
+        }
+      });
       page = await ctx.newPage();
 
       let smsBaseline = '';

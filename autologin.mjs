@@ -84,7 +84,7 @@ Magpie Codex 自动重登工具
   node autologin.mjs test                运行内置自检（凭据解析、TOTP 算法、状态判断）
 
 常用参数:
-  --show-browser     登录时显示 Chrome 窗口（默认离屏运行，不占用鼠标与桌面）
+  --show-browser     登录时显示 Chrome 窗口（默认无头运行，不显示任何窗口）
   --credentials <文件>  指定凭据文件路径（默认读取 config.json）
   --port <端口>      GUI 端口（默认 18321）
   --no-open          启动 GUI 后不自动打开浏览器
@@ -139,7 +139,7 @@ async function listAccounts(cfg, runCheck) {
             ? '33'
             : '90';
     const statusText = color(statusCode, padDisplay(statusPad, 14));
-    const totp = a.totpKind === '2fa.run' ? '2fa.run' : a.totpKind === 'secret' ? '本地密钥' : '无';
+    const totp = a.hasTotp ? '已配置' : '无';
     const quota = (a.windows || [])
       .map((w) => `${String(w.name).replace(' hours', 'h').replace(' days', 'd')} 剩余${w.remaining}%`)
       .join(' | ');

@@ -76,7 +76,7 @@ export class TotpService {
     if (account.totpUrl) {
       return this.fetchFrom2faRun(account.totpUrl);
     }
-    throw new Error('该账号未配置 2FA 方式（2fa.run 链接或本地密钥）');
+    throw new Error('该账号未配置 2FA（请填写 2fa.run 链接或 Base32 密钥）');
   }
 
   async solveSlider(page) {
