@@ -121,6 +121,29 @@ function errorScreenshotPath(email) {
   return path.join(dir, `error-${safe}-${stamp}.png`);
 }
 
+export function isRetryableLoginFailure(message) {
+  const m = String(message || '').trim();
+  if (!m) return false;
+  if (/已取消|取消登录/.test(m)) return false;
+  if (
+    /邮箱验证码|无法识别验证码类型|凭据文件中没有手机号|凭据文件中没有短信接码链接|获取 2FA 验证码失败|2FA 验证码多次未通过|短信验证码多次未通过/.test(
+      m,
+    )
+  ) {
+    return false;
+  }
+  // 明确的邮箱/密码/手机号被拒绝属于确定性错误，重复提交可能触发风控或锁定。
+  if (/^(邮箱步骤失败|密码步骤失败|手机号步骤失败)/.test(m)) {
+    if (/incorrect|wrong|invalid|doesn't exist|couldn't find|not recognized|密码错误|账号|账户|locked|锁定/i.test(m)) {
+      return false;
+    }
+    return /try again|稍后再试|稍后重试|temporar|network|connection|timeout|超时|went wrong|请重试|failed/i.test(m);
+  }
+  return /仍停留在密码页|仍停留在手机号步骤|等待登录回调超时|Cloudflare|安全校验|超时|timeout|net::ERR|Target closed|browser has been closed|页面被关闭|socket hang up|ECONN|ETIMEDOUT|导航|magpie 换取登录令牌失败|等待 magpie 登录链接超时/i.test(
+    m,
+  );
+}
+
 // magpie accounts add 会在后台尝试用 BROWSER（或系统默认浏览器）打开授权链接；
 // 我们用内置无头 Chrome 接管登录，所以把 BROWSER 指向一个静默退出的占位程序，
 // 避免用户桌面上弹出 ChatGPT 登录页。
@@ -166,6 +189,10 @@ export class LoginRunner {
     this.totp = new TotpService({ getTotpContext: () => this.getTotpContext(), log: (m) => this.log(m) });
     this.addSession = null;
     this.cancelRequested = false;
+    const configuredAttempts = Number(cfg.loginMaxAttempts);
+    this.loginMaxAttempts = Number.isFinite(configuredAttempts) && configuredAttempts > 0
+      ? Math.min(5, Math.round(configuredAttempts))
+      : 2;
   }
 
   setLogger(fn) {
@@ -257,6 +284,27 @@ export class LoginRunner {
     }
   }
 
+  async loginAccountWithRetry(account) {
+    const total = Math.max(1, Math.min(5, Math.floor(Number(this.loginMaxAttempts) || 2)));
+    let last = null;
+    for (let attempt = 1; attempt <= total; attempt++) {
+      if (attempt > 1) {
+        this.log(`[${account.email}] 第 ${attempt - 1} 次尝试失败，1.5 秒后自动重试（第 ${attempt}/${total} 次）…`, 'warn');
+        this.onStep('retrying', `自动重试（第 ${attempt}/${total} 次）…`);
+        await sleep(1500);
+        if (this.cancelRequested) {
+          return { ok: false, email: account.email, message: '已取消登录' };
+        }
+      }
+      const result = await this.loginAccount(account);
+      last = result;
+      if (result && result.ok) return result;
+      if (this.cancelRequested) break;
+      if (!result || !isRetryableLoginFailure(result.message)) break;
+    }
+    return last;
+  }
+
   async loginAccount(account) {
     const email = account.email;
     this.cancelRequested = false;
@@ -330,6 +378,7 @@ export class LoginRunner {
       let emailSubmittedAt = 0;
       let passwordSubmitted = false;
       let passwordSubmittedAt = 0;
+      let passwordAttempts = 0;
       let lastTotpSubmitAt = 0;
       let totpAttempts = 0;
       let smsAttempts = 0;
@@ -417,15 +466,28 @@ export class LoginRunner {
             await clickContinue(page);
             passwordSubmitted = true;
             passwordSubmittedAt = Date.now();
+            passwordAttempts = 1;
             this.log(`[${email}] 已填写密码，等待 2FA 验证…`, 'info');
             this.onStep('password', '已填写密码');
             await sleep(1200);
             continue;
           }
-          if (Date.now() - passwordSubmittedAt > 5000) {
+          const sincePassword = Date.now() - passwordSubmittedAt;
+          if (sincePassword > 5000) {
             const err = findErrorLine(text);
             if (err) throw new Error('密码步骤失败: ' + err);
-            if (Date.now() - passwordSubmittedAt > 12000) {
+            // 提交后页面没有报错却仍停在密码输入框，可能是页面加载/遮罩导致首次点击未生效，再提交一次
+            if (passwordAttempts < 2) {
+              await page.locator('input[type=password]').first().fill(account.password);
+              await clickContinue(page);
+              passwordAttempts += 1;
+              passwordSubmittedAt = Date.now();
+              this.log(`[${email}] 密码提交后页面未跳转，重新提交密码（第 ${passwordAttempts} 次尝试）…`, 'warn');
+              this.onStep('password', '重新提交密码');
+              await sleep(1000);
+              continue;
+            }
+            if (sincePassword > 12000) {
               throw new Error('提交密码后页面仍停留在密码页，可能密码错误或需要人工处理');
             }
           }

@@ -14,6 +14,7 @@ const DEFAULT_CONFIG = {
   showBrowser: false,
   proxy: '',
   loginTimeoutSec: 120,
+  loginMaxAttempts: 2,
   smsTimeoutSec: 120,
 };
 
@@ -150,6 +151,8 @@ export function loadConfig(overrides = {}) {
   cfg.port = Number(cfg.port) || 18321;
   cfg.showBrowser = Boolean(cfg.showBrowser);
   cfg.loginTimeoutSec = Number(cfg.loginTimeoutSec) || 120;
+  const loginAttempts = Number(cfg.loginMaxAttempts);
+  cfg.loginMaxAttempts = Number.isFinite(loginAttempts) && loginAttempts > 0 ? Math.min(5, Math.round(loginAttempts)) : 2;
   cfg.smsTimeoutSec = Number(cfg.smsTimeoutSec) || 120;
   return cfg;
 }

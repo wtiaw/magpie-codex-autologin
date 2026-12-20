@@ -185,7 +185,7 @@ async function runLoginJob(emails) {
       state.job.step = 'preparing';
       state.job.message = `准备登录 ${acc.email}…`;
       addLog(`-------- 开始处理 ${acc.email} --------`, 'info');
-      const result = await runner.loginAccount(acc);
+      const result = await runner.loginAccountWithRetry(acc);
       state.job.results.push(result);
       if (result.ok) state.refreshFailed.delete(acc.emailLower);
       if (runner.cancelRequested) break;

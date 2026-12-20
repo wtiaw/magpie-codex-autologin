@@ -16,6 +16,7 @@ import {
 import { generateTotp, base32Decode, totpRemainingSeconds } from '../src/totp.mjs';
 import { parseRefreshOutput, buildStatuses, decodeJwtPayload, subscriptionInfoFromLogin } from '../src/magpie.mjs';
 import { parseSmsResponse } from '../src/sms.mjs';
+import { isRetryableLoginFailure, LoginRunner } from '../src/login.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -28,6 +29,21 @@ function test(name, fn) {
     console.error('    ' + (e.stack || e.message || e));
     process.exitCode = 1;
   }
+}
+
+const asyncTests = [];
+function testAsync(name, fn) {
+  asyncTests.push(async () => {
+    try {
+      await fn();
+      passed++;
+      console.log(`  ✓ ${name}`);
+    } catch (e) {
+      console.error(`  ✗ ${name}`);
+      console.error('    ' + (e.stack || e.message || e));
+      process.exitCode = 1;
+    }
+  });
 }
 
 const FAKE_SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
@@ -306,6 +322,61 @@ test('移除账号并保留其他账号', () => {
   assert.equal(missing.ok, false);
   assert.equal(missing.status, 404);
 });
+
+console.log('登录自动重试测试');
+test('区分可重试的临时失败与确定性凭据错误', () => {
+  assert.equal(isRetryableLoginFailure('提交密码后页面仍停留在密码页，可能密码错误或需要人工处理'), true);
+  assert.equal(isRetryableLoginFailure('等待登录回调超时，当前页面「Sign in」'), true);
+  assert.equal(isRetryableLoginFailure('密码步骤失败: Incorrect email or password.'), false);
+  assert.equal(
+    isRetryableLoginFailure('登录要求邮箱验证码（Check your inbox），当前未配置邮箱读取，无法自动完成'),
+    false,
+  );
+  assert.equal(isRetryableLoginFailure('2FA 验证码多次未通过: Incorrect code'), false);
+  assert.equal(isRetryableLoginFailure('已取消登录'), false);
+});
+testAsync('临时失败后自动重新发起一次登录', async () => {
+  const logs = [];
+  let calls = 0;
+  const fake = {
+    loginMaxAttempts: 2,
+    cancelRequested: false,
+    log: (line) => logs.push(line),
+    onStep: () => {},
+    async loginAccount() {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: false,
+          email: 'retry@example.com',
+          message: '提交密码后页面仍停留在密码页，可能密码错误或需要人工处理',
+        };
+      }
+      return { ok: true, email: 'retry@example.com', message: '登录成功' };
+    },
+  };
+  const result = await LoginRunner.prototype.loginAccountWithRetry.call(fake, { email: 'retry@example.com' });
+  assert.equal(result.ok, true);
+  assert.equal(calls, 2);
+  assert.ok(logs.some((line) => /自动重试（第 2\/2 次）/.test(line)));
+});
+testAsync('密码错误等确定性失败不自动重试', async () => {
+  let calls = 0;
+  const fake = {
+    loginMaxAttempts: 2,
+    cancelRequested: false,
+    log: () => {},
+    onStep: () => {},
+    async loginAccount() {
+      calls += 1;
+      return { ok: false, email: 'wrong@example.com', message: '密码步骤失败: Incorrect email or password.' };
+    },
+  };
+  const result = await LoginRunner.prototype.loginAccountWithRetry.call(fake, { email: 'wrong@example.com' });
+  assert.equal(result.ok, false);
+  assert.equal(calls, 1);
+});
+for (const run of asyncTests) await run();
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
 

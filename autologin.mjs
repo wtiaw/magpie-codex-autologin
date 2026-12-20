@@ -274,7 +274,7 @@ async function main() {
     for (const acc of targets) {
       if (cancelled) break;
       consoleLog('info', `──────── 开始登录 ${acc.email} ────────`);
-      const r = await runner.loginAccount(acc);
+      const r = await runner.loginAccountWithRetry(acc);
       results.push(r);
       consoleLog(r.ok ? 'success' : 'error', `${acc.email}: ${r.ok ? '登录成功' : '登录失败 - ' + r.message}`);
       if (cancelled) break;

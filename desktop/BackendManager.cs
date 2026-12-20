@@ -116,6 +116,7 @@ public sealed class BackendManager : IDisposable
             ["showBrowser"] = false,
             ["proxy"] = "",
             ["loginTimeoutSec"] = 120,
+            ["loginMaxAttempts"] = 2,
             ["smsTimeoutSec"] = 120,
         };
         var json = JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true });
