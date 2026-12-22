@@ -6,6 +6,7 @@
   let pollTimer = null;
   let toastTimer = null;
   let pendingDeleteEmail = '';
+  let rebindContext = { email: '', newEmail: '' };
 
   function escapeHtml(v) {
     return String(v == null ? '' : v)
@@ -80,6 +81,7 @@
     }
     if (acc.status === 'ok') return { cls: 'ok', label: '登录正常' };
     if (acc.status === 'expired') return { cls: 'expired', label: '登录已失效' };
+    if (acc.status === 'banned') return { cls: 'expired', label: '账号已封禁' };
     if (acc.status === 'not_added') return { cls: 'not_added', label: '未添加到 magpie' };
     return { cls: 'unknown', label: '状态未知' };
   }
@@ -153,6 +155,7 @@
         <div class="acc-quota">${renderQuota(acc)}</div>
         <div class="acc-actions">
           <button type="button" class="${btnCls}" data-login="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>${btnLabel}</button>
+          <button type="button" class="btn btn-sm" data-rebind="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''} title="将 OpenAI 账号绑定邮箱更换为你的个人邮箱">换绑邮箱</button>
           <button type="button" class="btn btn-sm" data-edit="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>编辑</button>
           <button type="button" class="btn btn-remove btn-sm" data-delete="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>移除</button>
         </div>
@@ -231,7 +234,7 @@
     const job = data.job || {};
     const total = accounts.length;
     const okCount = accounts.filter((a) => a.status === 'ok').length;
-    const expiredCount = accounts.filter((a) => a.status === 'expired').length;
+    const expiredCount = accounts.filter((a) => a.status === 'expired' || a.status === 'banned').length;
     const missingCount = accounts.filter((a) => a.status === 'not_added').length;
 
     $('statTotal').textContent = String(total);
@@ -586,6 +589,96 @@
     $('confirmModal').classList.add('hidden');
   }
 
+  function showRebindError(message) {
+    const el = $('rebindError');
+    el.textContent = message || '';
+    el.classList.toggle('hidden', !message);
+  }
+
+  function openRebindModal(acc) {
+    rebindContext = { email: acc.email, newEmail: '' };
+    $('rebindOldEmail').textContent = acc.email;
+    $('rebindNewEmail').value = '';
+    $('rebindNewEmailShow').textContent = '';
+    $('rebindCode').value = '';
+    $('rebindStep1').classList.remove('hidden');
+    $('rebindStep2').classList.add('hidden');
+    $('rebindSend').disabled = false;
+    $('rebindVerify').disabled = false;
+    showRebindError('');
+    $('rebindModal').classList.remove('hidden');
+    setTimeout(() => $('rebindNewEmail').focus(), 30);
+  }
+
+  function closeRebindModal() {
+    $('rebindModal').classList.add('hidden');
+    showRebindError('');
+    rebindContext = { email: '', newEmail: '' };
+  }
+
+  async function sendRebindCode() {
+    const btn = $('rebindSend');
+    if (btn.disabled) return;
+    const newEmail = $('rebindNewEmail').value.trim();
+    if (!newEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+      showRebindError('请填写正确的新邮箱地址');
+      $('rebindNewEmail').focus();
+      return;
+    }
+    showRebindError('');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '发送中…';
+    try {
+      const res = await api('/api/accounts/rebind/begin', 'POST', { email: rebindContext.email, newEmail });
+      rebindContext.newEmail = res.newEmail || newEmail;
+      $('rebindNewEmailShow').textContent = rebindContext.newEmail;
+      $('rebindStep1').classList.add('hidden');
+      $('rebindStep2').classList.remove('hidden');
+      $('rebindCode').value = '';
+      setTimeout(() => $('rebindCode').focus(), 30);
+      toast(res.message || '验证码已发送到新邮箱', 'ok');
+    } catch (e) {
+      showRebindError(e.message || '发送验证码失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
+  async function verifyRebind() {
+    const btn = $('rebindVerify');
+    if (btn.disabled || !rebindContext.email) return;
+    const code = String($('rebindCode').value || '').replace(/\D/g, '');
+    if (!/^\d{4,8}$/.test(code)) {
+      showRebindError('请输入新邮箱收到的数字验证码');
+      $('rebindCode').focus();
+      return;
+    }
+    showRebindError('');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '确认中…';
+    try {
+      const res = await api('/api/accounts/rebind/verify', 'POST', {
+        email: rebindContext.email,
+        newEmail: rebindContext.newEmail,
+        code,
+      });
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      closeRebindModal();
+      toast(res.message || `邮箱已换绑为 ${res.email}`, 'ok');
+    } catch (e) {
+      showRebindError(e.message || '确认换绑失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
   async function confirmDeleteAccount() {
     const email = pendingDeleteEmail;
     if (!email) return;
@@ -640,6 +733,14 @@
         if (acc) openAccountModal('edit', acc);
         return;
       }
+      if (ev.target.closest('[data-rebind]')) {
+        const target = ev.target.closest('[data-rebind]');
+        if (target.disabled) return;
+        const email = target.getAttribute('data-rebind');
+        const acc = data && (data.accounts || []).find((a) => a.email.toLowerCase() === email.toLowerCase());
+        if (acc) openRebindModal(acc);
+        return;
+      }
       if (ev.target.closest('[data-delete]')) {
         const target = ev.target.closest('[data-delete]');
         if (target.disabled) return;
@@ -658,6 +759,33 @@
       if (ev.target === $('accountModal')) closeAccountModal();
     });
 
+    $('rebindSend').addEventListener('click', sendRebindCode);
+    $('rebindVerify').addEventListener('click', verifyRebind);
+    $('rebindBack').addEventListener('click', () => {
+      $('rebindStep2').classList.add('hidden');
+      $('rebindStep1').classList.remove('hidden');
+      $('rebindCode').value = '';
+      showRebindError('');
+      setTimeout(() => $('rebindNewEmail').focus(), 30);
+    });
+    $('rebindCancel').addEventListener('click', closeRebindModal);
+    $('rebindClose').addEventListener('click', closeRebindModal);
+    $('rebindModal').addEventListener('click', (ev) => {
+      if (ev.target === $('rebindModal')) closeRebindModal();
+    });
+    $('rebindNewEmail').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        sendRebindCode();
+      }
+    });
+    $('rebindCode').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        verifyRebind();
+      }
+    });
+
     $('confirmCancel').addEventListener('click', closeConfirmModal);
     $('confirmClose').addEventListener('click', closeConfirmModal);
     $('confirmModal').addEventListener('click', (ev) => {
@@ -669,6 +797,7 @@
       if (ev.key !== 'Escape') return;
       if (!$('confirmModal').classList.contains('hidden')) closeConfirmModal();
       else if (!$('accountModal').classList.contains('hidden')) closeAccountModal();
+      else if (!$('rebindModal').classList.contains('hidden')) closeRebindModal();
     });
 
     $('btnCancel').addEventListener('click', async () => {

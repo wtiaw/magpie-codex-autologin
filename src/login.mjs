@@ -33,6 +33,8 @@ async function readPageInfo(page) {
           value: el.value || '',
           autocomplete: el.getAttribute('autocomplete') || '',
           label: el.getAttribute('aria-label') || '',
+          disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
+          readOnly: Boolean(el.readOnly),
         }));
       const buttons = [...document.querySelectorAll('button,[role=button],a')]
         .filter(isVisible)
@@ -101,6 +103,39 @@ async function clickContinue(page) {
     return 'submit';
   }
   return '';
+}
+
+async function fillInput(page, selector, value, timeout = 8000) {
+  try {
+    await page.locator(selector).first().fill(String(value ?? ''), { timeout });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function clickPasswordFallback(page) {
+  const re =
+    /continue with password|continue using password|use password instead|log ?in with password|sign ?in with password|继续使用密码|使用密码登录|改用密码/i;
+  for (const role of ['button', 'link']) {
+    const loc = page.getByRole(role, { name: re }).first();
+    if (await loc.isVisible().catch(() => false)) {
+      await loc.click({ timeout: 5000 }).catch(() => {});
+      return true;
+    }
+  }
+  const byText = page.getByText(re).first();
+  if (await byText.isVisible().catch(() => false)) {
+    await byText.click({ timeout: 5000 }).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+export function isAccountBannedMessage(message) {
+  return /账号已被封禁|account_deactivated|account_banned|account_suspended|account_disabled|deleted or deactivated|has been (?:banned|suspended|disabled|deactivated)/i.test(
+    String(message || ''),
+  );
 }
 
 function pickInput(info, kinds) {
@@ -433,6 +468,8 @@ export class LoginRunner {
       let phoneSubmittedAt = 0;
       let phoneAttempts = 0;
       let lastCfClickAt = 0;
+      let lastPasswordFallbackAt = 0;
+      let passwordFallbackClicks = 0;
       let consentClicks = 0;
       let lastNotice = '';
       let lastNoticeAt = 0;
@@ -467,6 +504,35 @@ export class LoginRunner {
         const codeInput = pickInput(info, [(i) => i.name === 'code', (i) => i.autocomplete === 'one-time-code']);
         const phoneInput = pickInput(info, [(i) => i.type === 'tel', (i) => /phone/i.test(i.name), (i) => /phone/i.test(i.placeholder)]);
 
+        // 0) OpenAI 认证错误页（例如账号被停用/删除、登录被撤销）
+        if (
+          !emailInput &&
+          !passwordInput &&
+          (/Authentication Error/i.test(hay) ||
+            /error_code:/i.test(hay) ||
+            /account_deactivated|deleted or deactivated|You do not have an account|has been (?:banned|suspended|disabled|deactivated)/i.test(
+              hay,
+            ))
+        ) {
+          const codeMatch = text.match(/error_code:\s*([a-z0-9_]+)/i);
+          const errorCode = codeMatch ? codeMatch[1] : '';
+          const combined = `${errorCode} ${text}`;
+          let reason = '当前账号无法完成登录';
+          if (
+            errorCode === 'account_deactivated' ||
+            /deleted or deactivated|You do not have an account/i.test(combined)
+          ) {
+            reason = '账号已被封禁或停用（账号已删除/停用）';
+          } else if (
+            /account_banned|account_suspended|account_disabled|has been (?:banned|suspended|disabled)/i.test(combined)
+          ) {
+            reason = '账号已被封禁或停用';
+          } else if (/revoked/i.test(combined)) {
+            reason = '登录已被撤销';
+          }
+          throw new Error(`OpenAI 登录被拒绝${errorCode ? '（' + errorCode + '）' : ''}: ${reason}`);
+        }
+
         // 1) Cloudflare / security verification interstitial
         if (!emailInput && !passwordInput && /Just a moment|Performing security verification|Verify you are human|Checking your browser|Cloudflare/i.test(hay)) {
           notice('OpenAI 正在进行 Cloudflare 安全校验，等待自动通过…');
@@ -486,6 +552,36 @@ export class LoginRunner {
         }
 
         // 2) Email step
+        const passwordFallbackRe =
+          /continue with password|continue using password|use password instead|log ?in with password|sign ?in with password|继续使用密码|使用密码登录|改用密码/i;
+        const hasPasswordFallback = (info.buttons || []).some((b) =>
+          passwordFallbackRe.test(`${b.text || ''} ${b.aria || ''}`),
+        );
+        if (
+          hasPasswordFallback &&
+          !emailInput &&
+          !passwordInput &&
+          passwordFallbackClicks < 2 &&
+          Date.now() - lastPasswordFallbackAt > 3000
+        ) {
+          lastPasswordFallbackAt = Date.now();
+          this.log(`[${email}] 检测到“继续使用密码”选项，切换到密码登录…`, 'info');
+          this.onStep('password-fallback', '切换到密码登录');
+          if (await clickPasswordFallback(page)) {
+            passwordFallbackClicks += 1;
+            passwordSubmitted = false;
+            passwordAttempts = 0;
+            passwordSubmittedAt = 0;
+            totpAttempts = 0;
+            lastTotpSubmitAt = 0;
+            emailCodeAttempts = 0;
+            lastEmailCodeSubmitAt = 0;
+            mailboxAutoAttempted = false;
+            await sleep(1500);
+            continue;
+          }
+        }
+
         if (emailInput && !passwordInput) {
           if (!emailSubmitted) {
             await page.locator('input[type=email], input[name=email], input[autocomplete=email]').first().fill(email);
@@ -583,7 +679,13 @@ export class LoginRunner {
             /Check your authenticator/i.test(title);
           if (isAuthenticator) {
             if (!codeInput) {
+              notice('等待 2FA 验证结果（页面切换中）…');
               await sleep(500);
+              continue;
+            }
+            if (codeInput.disabled || codeInput.readOnly) {
+              notice('OpenAI 正在验证 2FA 验证码，等待页面跳转…');
+              await sleep(600);
               continue;
             }
             if (Date.now() - lastTotpSubmitAt < 3500) {
@@ -591,7 +693,14 @@ export class LoginRunner {
               continue;
             }
             const err = findErrorLine(text);
-            if (totpAttempts > 0 && err) this.log(`[${email}] 上次 2FA 验证码未通过: ${err}`, 'warn');
+            if (totpAttempts > 0) {
+              if (!err) {
+                notice('OpenAI 正在验证 2FA 验证码，等待页面跳转…');
+                await sleep(700);
+                continue;
+              }
+              this.log(`[${email}] 上次 2FA 验证码未通过: ${err}`, 'warn');
+            }
             if (totpAttempts >= 4) throw new Error(`2FA 验证码多次未通过${err ? ': ' + err : ''}`);
             this.onStep('totp', '获取 2FA 验证码…');
             let code;
@@ -601,7 +710,12 @@ export class LoginRunner {
               throw new Error('获取 2FA 验证码失败: ' + e.message);
             }
             if (this.cancelRequested) throw new Error('已取消登录');
-            await page.locator('input[name=code], input[autocomplete=one-time-code]').first().fill(code);
+            const filled = await fillInput(page, 'input[name=code], input[autocomplete=one-time-code]', code);
+            if (!filled) {
+              notice('2FA 验证码输入框暂不可用，等待页面恢复…');
+              await sleep(700);
+              continue;
+            }
             await clickContinue(page);
             totpAttempts += 1;
             lastTotpSubmitAt = Date.now();
@@ -619,12 +733,27 @@ export class LoginRunner {
           if (smsLike && !emailLike) {
             if (!account.smsUrl) throw new Error('登录需要短信验证码，但凭据文件中没有短信接码链接');
             if (!codeInput) {
+              notice('等待短信验证码输入框…');
               await sleep(500);
+              continue;
+            }
+            if (codeInput.disabled || codeInput.readOnly) {
+              notice('OpenAI 正在验证短信验证码，等待页面跳转…');
+              await sleep(600);
               continue;
             }
             if (Date.now() - lastSmsSubmitAt < 5000) {
               await sleep(500);
               continue;
+            }
+            if (smsAttempts > 0) {
+              const err = findErrorLine(text);
+              if (!err) {
+                notice('OpenAI 正在验证短信验证码，等待页面跳转…');
+                await sleep(700);
+                continue;
+              }
+              this.log(`[${email}] 上次短信验证码未通过: ${err}`, 'warn');
             }
             if (smsAttempts >= 3) throw new Error('短信验证码多次未通过');
             this.onStep('sms', '等待短信验证码…');
@@ -635,7 +764,12 @@ export class LoginRunner {
               requestContext: ctx.request,
               log: (m) => this.log(`[${email}] ${m}`),
             });
-            await page.locator('input[name=code], input[autocomplete=one-time-code]').first().fill(code);
+            const filled = await fillInput(page, 'input[name=code], input[autocomplete=one-time-code]', code);
+            if (!filled) {
+              notice('短信验证码输入框暂不可用，等待页面恢复…');
+              await sleep(700);
+              continue;
+            }
             await clickContinue(page);
             smsAttempts += 1;
             lastSmsSubmitAt = Date.now();
@@ -648,7 +782,13 @@ export class LoginRunner {
           }
           if (emailLike) {
             if (!codeInput) {
+              notice('等待邮箱验证码输入框…');
               await sleep(500);
+              continue;
+            }
+            if (codeInput.disabled || codeInput.readOnly) {
+              notice('OpenAI 正在验证邮箱验证码，等待页面跳转…');
+              await sleep(600);
               continue;
             }
             if (Date.now() - lastEmailCodeSubmitAt < 5000) {
@@ -656,7 +796,14 @@ export class LoginRunner {
               continue;
             }
             const err = findErrorLine(text);
-            if (emailCodeAttempts > 0 && err) this.log(`[${email}] 上次邮箱验证码未通过: ${err}`, 'warn');
+            if (emailCodeAttempts > 0) {
+              if (!err) {
+                notice('OpenAI 正在验证邮箱验证码，等待页面跳转…');
+                await sleep(700);
+                continue;
+              }
+              this.log(`[${email}] 上次邮箱验证码未通过: ${err}`, 'warn');
+            }
             if (emailCodeAttempts >= 3) throw new Error('邮箱验证码多次未通过');
             const emailTimeoutMs = Math.max(30, this.cfg.emailCodeTimeoutSec || 180) * 1000;
             this.onStep('email-code', '等待邮箱验证码…');
@@ -723,7 +870,12 @@ export class LoginRunner {
             if (!/^\d{4,8}$/.test(cleanCode)) throw new Error('邮箱验证码格式无效');
             // 等待人工输入可能超过常规登录超时，提交前把剩余时间补回来
             deadline = Math.max(deadline, Date.now() + 90000);
-            await page.locator('input[name=code], input[autocomplete=one-time-code]').first().fill(cleanCode);
+            const filled = await fillInput(page, 'input[name=code], input[autocomplete=one-time-code]', cleanCode);
+            if (!filled) {
+              notice('邮箱验证码输入框暂不可用，等待页面恢复…');
+              await sleep(700);
+              continue;
+            }
             await clickContinue(page);
             emailCodeAttempts += 1;
             lastEmailCodeSubmitAt = Date.now();

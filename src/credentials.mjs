@@ -596,3 +596,38 @@ export function importAccounts(cfg, { content } = {}) {
   }
   return { ok: true, added, updated, total: accounts.length, errors, format: parsed.format };
 }
+
+export function renameAccountEmail(cfg, oldEmail, newEmail) {
+  let store;
+  try {
+    store = ensureAccountsStore(cfg);
+  } catch (e) {
+    return { ok: false, error: `无法读取账号配置: ${e.message}` };
+  }
+  const cleanNew = String(newEmail || '').trim();
+  if (!EMAIL_RE.test(cleanNew)) return { ok: false, error: '新邮箱格式不正确' };
+  const oldLower = String(oldEmail || '').trim().toLowerCase();
+  const newLower = cleanNew.toLowerCase();
+  const accounts = store.accounts.slice();
+  const idx = accounts.findIndex((a) => a.emailLower === oldLower);
+  if (idx < 0) return { ok: false, error: '账号配置中找不到原账号' };
+  if (oldLower === newLower) return { ok: false, error: '新邮箱不能与当前邮箱相同' };
+  if (accounts.some((a) => a.emailLower === newLower)) {
+    return { ok: false, error: '新邮箱已存在于账号配置中' };
+  }
+  const previousEmail = accounts[idx].email;
+  accounts[idx] = {
+    ...accounts[idx],
+    email: cleanNew,
+    emailLower: newLower,
+    // 旧邮箱的取件凭据不再适用于新邮箱
+    emailPassword: '',
+    emailCodeUrl: '',
+  };
+  try {
+    saveAccountsStore(cfg, accounts);
+  } catch (e) {
+    return { ok: false, error: `保存账号配置失败: ${e.message}` };
+  }
+  return { ok: true, oldEmail: previousEmail, email: cleanNew, account: accounts[idx] };
+}

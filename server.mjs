@@ -8,6 +8,7 @@ import {
   ensureAccountsStore,
   upsertAccount,
   removeAccount,
+  renameAccountEmail,
   exportAccountsPayload,
   importAccounts,
 } from './src/credentials.mjs';
@@ -19,7 +20,8 @@ import {
   getAccountsJson,
   buildStatuses,
 } from './src/magpie.mjs';
-import { LoginRunner } from './src/login.mjs';
+import { LoginRunner, isAccountBannedMessage } from './src/login.mjs';
+import { beginChangeEmail, verifyChangeEmail, updateMagpieLoginEmail } from './src/rebind.mjs';
 
 const cliArgs = process.argv.slice(2);
 const noOpen = cliArgs.includes('--no-open') || process.env.NO_OPEN === '1';
@@ -50,6 +52,8 @@ const state = {
   refreshPromise: null,
   starting: false,
   runner: null,
+  accountBans: new Map(),
+  rebinds: new Map(),
   actualPort: cfg.port,
 };
 
@@ -105,6 +109,17 @@ async function refreshStatus() {
   }
 }
 
+function applyAccountBans(accounts) {
+  for (const acc of accounts || []) {
+    const ban = state.accountBans.get(acc.emailLower);
+    if (ban) {
+      acc.status = 'banned';
+      acc.message = ban;
+    }
+  }
+  return accounts;
+}
+
 function collectState() {
   const credentials = loadAccountsStore(cfg);
   const logins = readLogins(cfg);
@@ -116,6 +131,7 @@ function collectState() {
     refreshFailed: state.refreshFailed,
     cliAccounts: state.cliAccounts,
   });
+  applyAccountBans(accounts);
   return {
     now: Date.now(),
     credentials: {
@@ -199,7 +215,12 @@ async function runLoginJob(emails) {
       addLog(`-------- 开始处理 ${acc.email} --------`, 'info');
       const result = await runner.loginAccountWithRetry(acc);
       state.job.results.push(result);
-      if (result.ok) state.refreshFailed.delete(acc.emailLower);
+      if (result.ok) {
+        state.refreshFailed.delete(acc.emailLower);
+        state.accountBans.delete(acc.emailLower);
+      } else if (isAccountBannedMessage(result.message)) {
+        state.accountBans.set(acc.emailLower, result.message);
+      }
       if (runner.cancelRequested) break;
     }
     const cancelled = runner.cancelRequested;
@@ -243,6 +264,11 @@ async function startExpiredJob() {
       refreshFailed: state.refreshFailed,
       cliAccounts: state.cliAccounts,
     });
+    applyAccountBans(accounts);
+    const banned = accounts.filter((a) => a.status === 'banned');
+    if (banned.length) {
+      addLog(`以下账号已被封禁或停用，跳过自动重登: ${banned.map((a) => a.email).join(', ')}`, 'warn');
+    }
     const targets = accounts.filter((a) => a.status === 'expired' || a.status === 'not_added').map((a) => a.email);
     if (!targets.length) {
       addLog('没有检测到需要重新登录的账号 🎉', 'success');
@@ -387,14 +413,127 @@ async function handleRequest(req, res) {
         return;
       }
       const oldEmail = String(result.previousEmail || '').toLowerCase();
+      state.accountBans.delete(String(body.originalEmail || body.email || '').trim().toLowerCase());
       if (oldEmail && oldEmail !== result.email.toLowerCase()) {
         state.refreshFailed.delete(oldEmail);
+        state.accountBans.delete(oldEmail);
       }
       addLog(
         mode === 'update' ? `GUI 已更新账号配置: ${result.email}` : `GUI 已添加账号: ${result.email}`,
         'success',
       );
       sendJson(res, 200, { ok: true, action: result.action, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/begin') {
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再换绑邮箱' });
+        return;
+      }
+      const body = await readBody(req);
+      const oldEmail = String(body.email || '').trim();
+      const newEmail = String(body.newEmail || '').trim();
+      if (!oldEmail || !newEmail) {
+        sendJson(res, 400, { error: '请填写新邮箱' });
+        return;
+      }
+      const creds = loadAccountsStore(cfg);
+      const acc = creds.accounts.find((a) => a.emailLower === oldEmail.toLowerCase());
+      if (!acc) {
+        sendJson(res, 404, { error: '账号配置中找不到该账号' });
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+        sendJson(res, 400, { error: '新邮箱格式不正确' });
+        return;
+      }
+      if (acc.emailLower === newEmail.toLowerCase()) {
+        sendJson(res, 400, { error: '新邮箱不能与当前邮箱相同' });
+        return;
+      }
+      if (creds.accounts.some((a) => a.emailLower === newEmail.toLowerCase())) {
+        sendJson(res, 409, { error: '新邮箱已存在于账号配置中' });
+        return;
+      }
+      addLog(`[${acc.email}] 正在向新邮箱 ${newEmail} 发送换绑验证码…`, 'info');
+      const result = await beginChangeEmail(cfg, acc.email, newEmail);
+      if (!result.ok) {
+        addLog(`[${acc.email}] 换绑邮箱失败: ${result.error}`, 'error');
+        sendJson(res, 400, { error: result.error || '发送换绑验证码失败' });
+        return;
+      }
+      state.rebinds.set(acc.emailLower, {
+        oldEmail: acc.email,
+        newEmail: result.newEmail || newEmail,
+        startedAt: Date.now(),
+      });
+      addLog(`[${acc.email}] 已向新邮箱 ${newEmail} 发送换绑验证码，请查收并输入`, 'info');
+      sendJson(res, 200, {
+        ok: true,
+        email: acc.email,
+        newEmail: result.newEmail || newEmail,
+        message: `验证码已发送到 ${newEmail}，请查收并输入`,
+      });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/verify') {
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再换绑邮箱' });
+        return;
+      }
+      const body = await readBody(req);
+      const oldKey = String(body.email || '').trim().toLowerCase();
+      const pendingRebind = state.rebinds.get(oldKey);
+      if (!pendingRebind) {
+        sendJson(res, 400, { error: '请先点击“发送验证码”获取新邮箱验证码' });
+        return;
+      }
+      const newEmail = String(body.newEmail || pendingRebind.newEmail).trim();
+      if (newEmail.toLowerCase() !== pendingRebind.newEmail.toLowerCase()) {
+        sendJson(res, 400, { error: '新邮箱与待验证邮箱不一致，请重新发送验证码' });
+        return;
+      }
+      const code = String(body.code || '').replace(/\D/g, '');
+      if (!/^\d{4,8}$/.test(code)) {
+        sendJson(res, 400, { error: '请输入新邮箱收到的数字验证码' });
+        return;
+      }
+      addLog(`[${pendingRebind.oldEmail}] 正在确认换绑新邮箱 ${pendingRebind.newEmail}…`, 'info');
+      const verified = await verifyChangeEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail, code);
+      if (!verified.ok) {
+        addLog(`[${pendingRebind.oldEmail}] 换绑邮箱失败: ${verified.error}`, 'error');
+        sendJson(res, 400, { error: verified.error || '确认换绑失败' });
+        return;
+      }
+      state.rebinds.delete(oldKey);
+      const renamed = renameAccountEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
+      const magpieUpdated = updateMagpieLoginEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
+      state.refreshFailed.delete(oldKey);
+      state.accountBans.delete(oldKey);
+      const newKey = pendingRebind.newEmail.toLowerCase();
+      state.accountBans.delete(newKey);
+      state.rebinds.delete(newKey);
+      let message = `邮箱已换绑为 ${pendingRebind.newEmail}`;
+      if (!renamed.ok) {
+        message += `；更新本地账号配置失败: ${renamed.error}`;
+        addLog(`[${pendingRebind.oldEmail}] 换绑成功但更新本地账号配置失败: ${renamed.error}`, 'warn');
+      }
+      if (!magpieUpdated) {
+        message += '；请在 Magpie 中重新登录新邮箱';
+      }
+      addLog(
+        `[${pendingRebind.oldEmail}] 换绑邮箱成功: ${pendingRebind.newEmail}${magpieUpdated ? '（Magpie 账号已同步）' : '（请重新登录 Magpie）'}`,
+        'success',
+      );
+      sendJson(res, 200, {
+        ok: true,
+        oldEmail: pendingRebind.oldEmail,
+        email: pendingRebind.newEmail,
+        magpieUpdated,
+        localUpdated: renamed.ok,
+        message,
+        state: collectState(),
+      });
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/accounts/export') {
@@ -443,6 +582,8 @@ async function handleRequest(req, res) {
         return;
       }
       state.refreshFailed.delete(String(body.email || '').trim().toLowerCase());
+      state.accountBans.delete(String(body.email || '').trim().toLowerCase());
+      state.rebinds.delete(String(body.email || '').trim().toLowerCase());
       addLog(`GUI 已从账号配置中移除: ${result.email}（不影响 magpie 中已登录的账号）`, 'info');
       sendJson(res, 200, { ok: true, state: collectState() });
       return;

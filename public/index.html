@@ -49,7 +49,7 @@
         <div class="card stat">
           <div class="stat-label">需要重登</div>
           <div class="stat-value bad" id="statExpired">–</div>
-          <div class="stat-sub">refresh token 已失效</div>
+          <div class="stat-sub">登录失效 / 账号封禁</div>
         </div>
         <div class="card stat">
           <div class="stat-label">尚未添加</div>
@@ -162,6 +162,39 @@
             <button type="submit" class="btn btn-primary" id="accSubmit">保存</button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <div id="rebindModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="rebindTitle">
+      <div class="modal modal-sm">
+        <div class="modal-head">
+          <h3 id="rebindTitle">换绑邮箱</h3>
+          <button type="button" class="icon-btn" id="rebindClose" aria-label="关闭">✕</button>
+        </div>
+        <div class="form-hint">将把该 OpenAI 账号的绑定邮箱改为你的个人邮箱，聊天记录与账号数据保持不变。</div>
+        <div class="form-hint">当前账号：<strong id="rebindOldEmail"></strong></div>
+        <div id="rebindStep1">
+          <label class="field">
+            <span>新邮箱</span>
+            <input id="rebindNewEmail" type="email" placeholder="your-email@example.com" autocomplete="off" />
+          </label>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" id="rebindCancel">取消</button>
+            <button type="button" class="btn btn-primary" id="rebindSend">发送验证码</button>
+          </div>
+        </div>
+        <div id="rebindStep2" class="hidden">
+          <div class="form-hint">验证码已发送到新邮箱 <strong id="rebindNewEmailShow"></strong>，请查收并输入 6 位数字验证码。</div>
+          <label class="field">
+            <span>新邮箱验证码</span>
+            <input id="rebindCode" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="6 位验证码" />
+          </label>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" id="rebindBack">上一步</button>
+            <button type="button" class="btn btn-primary" id="rebindVerify">确认换绑</button>
+          </div>
+        </div>
+        <div id="rebindError" class="form-error hidden"></div>
       </div>
     </div>
 

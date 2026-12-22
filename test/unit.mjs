@@ -15,13 +15,15 @@ import {
   exportAccountsPayload,
   parseAccountsImport,
   importAccounts,
+  renameAccountEmail,
 } from '../src/credentials.mjs';
 import { generateTotp, base32Decode, totpRemainingSeconds } from '../src/totp.mjs';
 import { parseRefreshOutput, buildStatuses, decodeJwtPayload, subscriptionInfoFromLogin } from '../src/magpie.mjs';
 import { parseSmsResponse } from '../src/sms.mjs';
 import { parseEmailCodeResponse } from '../src/email.mjs';
 import { emailProvider } from '../src/mailbox.mjs';
-import { isRetryableLoginFailure, LoginRunner } from '../src/login.mjs';
+import { isRetryableLoginFailure, isAccountBannedMessage, LoginRunner } from '../src/login.mjs';
+import { makeDeviceId, buildChangeEmailHeaders, findRebindToken } from '../src/rebind.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -430,6 +432,97 @@ test('导入 JSON/旧格式文本并按邮箱合并账号', () => {
   assert.equal(bad.ok, false);
 });
 
+test('换绑邮箱时重命名本地账号并清理旧邮箱取件凭据', () => {
+  const rebindCfg = {
+    accountsPath: path.join(tmpDir, 'rebind-accounts.json'),
+    credentialsPath: path.join(tmpDir, 'rebind-legacy.md'),
+  };
+  let res = upsertAccount(rebindCfg, {
+    mode: 'add',
+    email: 'old-mail@example.com',
+    password: 'pw',
+    totp: FAKE_SECRET,
+    emailPassword: 'old-gmail-pass',
+    emailCodeUrl: 'https://mail.example.com/inbox',
+  });
+  assert.equal(res.ok, true);
+  const renamed = renameAccountEmail(rebindCfg, 'old-mail@example.com', 'new-mail@example.com');
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.oldEmail, 'old-mail@example.com');
+  assert.equal(renamed.email, 'new-mail@example.com');
+  const acc = loadAccountsStore(rebindCfg).accounts[0];
+  assert.equal(acc.email, 'new-mail@example.com');
+  assert.equal(acc.emailLower, 'new-mail@example.com');
+  assert.equal(acc.password, 'pw');
+  assert.equal(acc.totpSecret, FAKE_SECRET);
+  assert.equal(acc.emailPassword, '');
+  assert.equal(acc.emailCodeUrl, '');
+  assert.equal(renameAccountEmail(rebindCfg, 'new-mail@example.com', 'same@example.com').ok, true);
+  assert.equal(renameAccountEmail(rebindCfg, 'same@example.com', 'same@example.com').ok, false);
+});
+
+test('构建换绑邮箱请求头并检查 Magpie 令牌状态', () => {
+  const headerEligibility = buildChangeEmailHeaders({
+    token: 'tok',
+    accountId: 'acct-1',
+    pathName: '/backend-api/accounts/change_email/eligibility',
+    deviceId: 'dev-1',
+    sessionId: 'sess-1',
+  });
+  assert.equal(headerEligibility.Authorization, 'Bearer tok');
+  assert.equal(headerEligibility['oai-device-id'], 'dev-1');
+  assert.equal('chatgpt-account-id' in headerEligibility, false);
+  const headerBegin = buildChangeEmailHeaders({
+    token: 'tok',
+    accountId: 'acct-1',
+    pathName: '/backend-api/accounts/change_email/begin',
+    deviceId: 'dev-1',
+    sessionId: 'sess-1',
+    json: true,
+  });
+  assert.equal(headerBegin['chatgpt-account-id'], 'acct-1');
+  assert.equal(headerBegin['Content-Type'], 'application/json');
+  assert.match(makeDeviceId('user@example.com'), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
+  const magpieDir = path.join(tmpDir, 'rebind-magpie');
+  fs.mkdirSync(magpieDir, { recursive: true });
+  const fakeJwt = `eyJhbGciOiJub25lIn0.${Buffer.from(
+    JSON.stringify({
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-123', email: 'token@example.com' },
+    }),
+  ).toString('base64url')}.sig`;
+  fs.writeFileSync(
+    path.join(magpieDir, 'logins.json'),
+    JSON.stringify([
+      {
+        agent: 'codex',
+        user: 'valid@example.com',
+        auth: { tokens: { access_token: fakeJwt, account_id: 'acct-123' } },
+      },
+      {
+        agent: 'codex',
+        user: 'lapsed@example.com',
+        lapsed: 'expired',
+        auth: { tokens: { access_token: fakeJwt } },
+      },
+    ]),
+    'utf8',
+  );
+  const cfg = { magpieConfigDir: magpieDir };
+  const ok = findRebindToken(cfg, 'valid@example.com');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.accountId, 'acct-123');
+  assert.equal(findRebindToken(cfg, 'lapsed@example.com').ok, false);
+  assert.equal(findRebindToken(cfg, 'missing@example.com').ok, false);
+});
+
+test('识别账号封禁提示', () => {
+  assert.equal(isAccountBannedMessage('OpenAI 登录被拒绝（account_deactivated）: 账号已被封禁或停用'), true);
+  assert.equal(isAccountBannedMessage('Your account has been suspended'), true);
+  assert.equal(isAccountBannedMessage('提交密码后页面仍停留在密码页'), false);
+});
+
 test('编辑账号时留空密码/2FA 保持原值，修改 2FA 后类型更新', () => {
   const keep = upsertAccount(testCfg, {
     mode: 'update',
@@ -480,6 +573,7 @@ test('区分可重试的临时失败与确定性凭据错误', () => {
   );
   assert.equal(isRetryableLoginFailure('2FA 验证码多次未通过: Incorrect code'), false);
   assert.equal(isRetryableLoginFailure('已取消登录'), false);
+  assert.equal(isRetryableLoginFailure('OpenAI 登录被拒绝（account_deactivated）: 账号已被停用或删除'), false);
 });
 testAsync('临时失败后自动重新发起一次登录', async () => {
   const logs = [];
