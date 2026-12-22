@@ -726,6 +726,33 @@ test('解析 iCloud IMAP 原始邮件并提取验证码', () => {
   assert.match(html, /112233/);
 });
 
+test('解析含邮箱取件链接的账号行并支持协议内 --', () => {
+  const line = `demo@icloud.com---DemoPass+1---${FAKE_SECRET}---https://icapi.oaibx.com/api?token=abc19-o--fdSn_demo`;
+  const parsed = parseCredentialLine(line, 1);
+  assert.equal(parsed.email, 'demo@icloud.com');
+  assert.equal(parsed.password, 'DemoPass+1');
+  assert.equal(parsed.totpSecret, FAKE_SECRET);
+  assert.equal(parsed.totpKind, 'secret');
+  assert.equal(parsed.emailCodeUrl, 'https://icapi.oaibx.com/api?token=abc19-o--fdSn_demo');
+  assert.equal(parsed.smsUrl, '');
+  const imported = parseAccountsImport(line);
+  assert.equal(imported.accounts.length, 1);
+  assert.equal(imported.accounts[0].emailCodeUrl, 'https://icapi.oaibx.com/api?token=abc19-o--fdSn_demo');
+});
+
+test('解析邮箱取件接口 JSON：暂无验证码与有验证码', () => {
+  const empty = parseEmailCodeResponse(
+    '{"code":0,"msg":"No verification code","data":{"code":"","code_time":"","email":"","expired_date":""}}',
+  );
+  assert.equal(empty.empty, true);
+  assert.equal(empty.code, '');
+  const got = parseEmailCodeResponse(
+    '{"code":0,"msg":"ok","data":{"code":"654321","code_time":"2026-12-22 21:00:00","email":"x@icloud.com","expired_date":""}}',
+  );
+  assert.equal(got.empty, false);
+  assert.equal(got.code, '654321');
+});
+
 test('编辑账号时留空密码/2FA 保持原值，修改 2FA 后类型更新', () => {
   const keep = upsertAccount(testCfg, {
     mode: 'update',

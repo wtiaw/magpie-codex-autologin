@@ -15,12 +15,38 @@ function normalizeLine(line) {
 
 function tokenizeLine(line) {
   const tokens = [];
-  for (const chunk of line.split(/\s*-{2,}\s*/)) {
-    for (const piece of chunk.split('|')) {
-      const t = piece.trim();
-      if (t) tokens.push(t);
+  let current = '';
+  const pushCurrent = () => {
+    const t = current.trim();
+    if (t) tokens.push(t);
+    current = '';
+  };
+  let i = 0;
+  while (i < line.length) {
+    const rest = line.slice(i);
+    if (/^https?:\/\//i.test(rest)) {
+      pushCurrent();
+      let j = i;
+      while (j < line.length && !/[\s|]/.test(line[j])) j += 1;
+      tokens.push(line.slice(i, j));
+      i = j;
+      continue;
     }
+    const dash = rest.match(/^-{2,}/);
+    if (dash) {
+      pushCurrent();
+      i += dash[0].length;
+      continue;
+    }
+    if (line[i] === '|') {
+      pushCurrent();
+      i += 1;
+      continue;
+    }
+    current += line[i];
+    i += 1;
   }
+  pushCurrent();
   return tokens;
 }
 
@@ -60,7 +86,7 @@ function classifyToken(raw, ctx) {
     } catch {
       decoded = u.hostname + u.pathname;
     }
-    if (/(^|[./_-])(email|mail|inbox)([./_-]|$)/i.test(decoded)) {
+    if (/(^|[./_-])(email|mail|inbox|icapi|oaibx|emailcode|mailcode|verifycode)([./_-]|$)/i.test(decoded)) {
       return { type: 'emailCodeUrl', value: t };
     }
     return { type: 'url', value: t };
@@ -121,7 +147,10 @@ export function parseCredentialLine(rawLine, lineNumber) {
     else if (kind.type === 'phone' && !account.phone) account.phone = kind.value;
     else if (kind.type === 'smsUrl' && !account.smsUrl) account.smsUrl = kind.value;
     else if (kind.type === 'emailCodeUrl' && !account.emailCodeUrl) account.emailCodeUrl = kind.value;
-    else if (kind.type === 'url' && !account.totpUrl && /2fa|totp|otp/i.test(kind.value)) account.totpUrl = kind.value;
+    else if (kind.type === 'url') {
+      if (!account.totpUrl && /2fa|totp|otp/i.test(kind.value)) account.totpUrl = kind.value;
+      else if (!account.emailCodeUrl) account.emailCodeUrl = kind.value;
+    }
   }
 
   account.totpKind = account.totpUrl ? '2fa.run' : account.totpSecret ? 'secret' : 'none';

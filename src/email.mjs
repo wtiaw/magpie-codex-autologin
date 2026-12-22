@@ -72,6 +72,20 @@ export function parseEmailCodeResponse(text) {
   if (structuredCandidates.length) {
     return { empty: false, code: structuredCandidates[structuredCandidates.length - 1] };
   }
+  try {
+    const data = JSON.parse(raw);
+    const msg = String((data && (data.msg || data.message)) || '');
+    const dataObj = data && typeof data.data === 'object' && data.data ? data.data : null;
+    const dataCode = dataObj ? String(dataObj.code ?? '').trim() : '';
+    if (
+      /no\s+(verification\s+)?code|not\s+found|no\s+new|暂无|没有/i.test(msg) ||
+      (data && (data.code === 0 || data.code === '0') && !dataCode)
+    ) {
+      return { empty: true, code: '' };
+    }
+  } catch {
+    // 非 JSON 继续按文本解析
+  }
 
   const plain = stripHtml(raw);
   const code = extractCodeFromText(plain);
