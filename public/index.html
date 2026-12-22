@@ -75,6 +75,16 @@
           </div>
           <button id="btnCancel" class="btn btn-danger btn-sm hidden" type="button">取消任务</button>
         </div>
+        <div id="emailCodeBox" class="job-code hidden">
+          <div class="job-code-copy">
+            <div class="job-code-title">需要邮箱验证码</div>
+            <div id="emailCodeHint" class="job-code-hint">请查看邮箱中的 6 位验证码并填写</div>
+          </div>
+          <div class="job-code-form">
+            <input id="emailCodeInput" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="6 位验证码" />
+            <button id="btnSubmitEmailCode" class="btn btn-primary btn-sm" type="button">提交验证码</button>
+          </div>
+        </div>
         <div id="jobResults" class="job-results"></div>
       </section>
 
@@ -86,6 +96,9 @@
           </div>
           <div class="head-actions">
             <span id="refreshStamp" class="stamp"></span>
+            <button id="btnImportAccounts" class="btn btn-secondary btn-sm" type="button">导入</button>
+            <button id="btnExportAccounts" class="btn btn-secondary btn-sm" type="button">导出</button>
+            <input id="importFile" type="file" accept=".json,.txt,.md,application/json,text/plain" hidden />
             <button id="btnAddAccount" class="btn btn-primary btn-sm" type="button">
               <span class="btn-icon">＋</span> 添加账号
             </button>
@@ -133,6 +146,10 @@
           <label class="field">
             <span>2FA</span>
             <input id="accTotp" type="text" placeholder="粘贴 2fa.run 链接或 Base32 密钥（本质都是 TOTP）" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>邮箱验证码链接（可选）</span>
+            <input id="accEmailCode" type="url" placeholder="邮箱取件 API 链接；留空则登录时手动输入验证码" autocomplete="off" spellcheck="false" />
           </label>
           <div id="accHint" class="form-hint"></div>
           <div id="accError" class="form-error hidden"></div>

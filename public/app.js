@@ -114,6 +114,9 @@
       acc.hasTotp
         ? '<span class="badge badge-blue">2FA</span>'
         : '<span class="badge badge-line">无 2FA</span>';
+    const emailCodeBadge = acc.hasEmailCode
+      ? '<span class="badge badge-blue" title="已配置邮箱验证码读取链接，可自动获取邮箱验证码">邮箱码</span>'
+      : '';
     const planBadge = acc.plan ? `<span class="badge badge-orange">${escapeHtml(acc.plan)}</span>` : '';
     let expiryBadge = '<span class="badge badge-line">到期 未知</span>';
     const subTime = acc.subscriptionUntil ? Date.parse(acc.subscriptionUntil) : NaN;
@@ -139,6 +142,7 @@
           <div class="acc-meta">
             ${planBadge}
             ${totpBadge}
+            ${emailCodeBadge}
             ${expiryBadge}
           </div>
         </div>
@@ -170,6 +174,22 @@
     } else {
       $('jobTitle').textContent = job.ok ? `任务完成 · ${job.message}` : `任务结束 · ${job.message}`;
       $('jobStep').textContent = job.emails && job.emails.length ? `本次目标: ${job.emails.join('、')}` : '';
+    }
+    const pendingCode = job.running ? job.awaitingEmailCode : null;
+    const codeBox = $('emailCodeBox');
+    const wasHidden = codeBox.classList.contains('hidden');
+    codeBox.classList.toggle('hidden', !pendingCode);
+    if (pendingCode) {
+      const email = pendingCode.email || job.currentEmail || '';
+      $('emailCodeHint').textContent = `已向 ${email} 发送验证码，请查收邮件后在下方输入 6 位数字验证码`;
+      if (wasHidden) {
+        setTimeout(() => {
+          const input = $('emailCodeInput');
+          if (input) input.focus();
+        }, 30);
+      }
+    } else if (!job.running) {
+      $('emailCodeInput').value = '';
     }
     const results = Array.isArray(job.results) ? job.results : [];
     $('jobResults').innerHTML = results
@@ -272,6 +292,8 @@
     $('btnLoginExpired').disabled = busy;
     $('btnCancel').disabled = !job.running;
     $('btnAddAccount').disabled = busy;
+    $('btnImportAccounts').disabled = busy;
+    $('btnExportAccounts').disabled = busy;
 
     $('footMeta').textContent = [
       data.settings && data.settings.magpieExe ? `magpie: ${data.settings.magpieExe}` : '',
@@ -361,6 +383,103 @@
     await poll();
   }
 
+  async function submitEmailCode() {
+    const input = $('emailCodeInput');
+    const code = String(input.value || '').replace(/\D/g, '');
+    if (!/^\d{4,8}$/.test(code)) {
+      toast('请输入邮件中收到的数字验证码', 'bad');
+      input.focus();
+      return;
+    }
+    const btn = $('btnSubmitEmailCode');
+    if (btn.disabled) return;
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '提交中…';
+    try {
+      const res = await api('/api/email-code', 'POST', { code });
+      input.value = '';
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      toast('已提交邮箱验证码，继续登录…', 'ok');
+    } catch (e) {
+      toast(e.message || '提交邮箱验证码失败', 'bad');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
+  async function exportAccounts() {
+    if ($('btnExportAccounts').disabled) return;
+    try {
+      const res = await fetch('/api/accounts/export', { cache: 'no-store' });
+      if (!res.ok) {
+        let message = '导出失败';
+        try {
+          const j = await res.json();
+          if (j && j.error) message = j.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(message);
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('Content-Disposition') || '';
+      const m = /filename="?([^";]+)"?/i.exec(cd);
+      const filename = m ? m[1] : 'magpie-codex-accounts.json';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast(`已导出账号配置（${filename}），文件包含明文密码与 2FA，请妥善保管`, 'ok');
+    } catch (e) {
+      toast(e.message || '导出失败', 'bad');
+    }
+  }
+
+  async function handleImportFile(ev) {
+    const file = ev.target.files && ev.target.files[0];
+    ev.target.value = '';
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      toast('导入文件过大（最大 1MB）', 'bad');
+      return;
+    }
+    let content = '';
+    try {
+      content = await file.text();
+    } catch {
+      toast('读取导入文件失败', 'bad');
+      return;
+    }
+    const btn = $('btnImportAccounts');
+    if (btn.disabled) return;
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '导入中…';
+    try {
+      const res = await api('/api/accounts/import', 'POST', { content, filename: file.name });
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      const warn = res.errors && res.errors.length ? `，忽略 ${res.errors.length} 条无效记录（详见日志）` : '';
+      toast(`已导入账号：新增 ${res.added} 个，更新 ${res.updated} 个${warn}`, 'ok');
+    } catch (e) {
+      toast(e.message || '导入失败', 'bad');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
   function showAccountError(message) {
     const el = $('accError');
     el.textContent = message;
@@ -375,15 +494,20 @@
     $('accEmail').value = acc ? acc.email : '';
     $('accPassword').value = '';
     $('accTotp').value = '';
+    $('accEmailCode').value = '';
     $('accPassword').required = isAdd;
     $('accTotp').required = isAdd;
     $('accPassword').placeholder = isAdd ? '登录密码' : '留空则保持原密码不变';
     $('accTotp').placeholder =
       isAdd ? 'https://2fa.run/2fa/xxxx 或 Base32 密钥' : '留空保持原 2FA（已配置）';
+    $('accEmailCode').placeholder =
+      isAdd || !acc || !acc.hasEmailCode
+        ? '可选：邮箱取件 API 链接；留空则登录时手动输入验证码'
+        : '留空保持已配置的邮箱验证码链接';
     $('accHint').textContent =
       isAdd
-        ? '支持 2fa.run 链接、裸 token 或 Base32 密钥，本质都是 TOTP；无需填写短信接码。'
-        : '邮箱可修改；密码和 2FA 留空表示保持原值。2fa.run 链接与 Base32 密钥本质都是 TOTP。';
+        ? '支持 2fa.run 链接、裸 token 或 Base32 密钥，本质都是 TOTP。邮箱验证码链接可选：填写后自动轮询取码，留空则遇到邮箱验证码时在页面提示手动输入。'
+        : '邮箱可修改；密码、2FA 和邮箱验证码链接留空表示保持原值。2fa.run 链接与 Base32 密钥本质都是 TOTP。';
     $('accError').classList.add('hidden');
     $('accError').textContent = '';
     $('accSubmit').disabled = false;
@@ -405,6 +529,7 @@
       originalEmail: $('accOriginalEmail').value,
       password: $('accPassword').value,
       totp: $('accTotp').value.trim(),
+      emailCodeUrl: $('accEmailCode').value.trim(),
     };
     if (!body.email) {
       showAccountError('请填写邮箱');
@@ -416,6 +541,10 @@
     }
     if (mode === 'add' && !body.totp) {
       showAccountError('请填写 2FA（2fa.run 链接或 Base32 密钥）');
+      return;
+    }
+    if (body.emailCodeUrl && !/^https?:\/\//i.test(body.emailCodeUrl)) {
+      showAccountError('邮箱验证码链接需以 http:// 或 https:// 开头');
       return;
     }
     $('accError').classList.add('hidden');
@@ -477,6 +606,18 @@
   function bind() {
     $('btnRefresh').addEventListener('click', refreshStatus);
     $('btnLoginExpired').addEventListener('click', loginExpired);
+    $('btnSubmitEmailCode').addEventListener('click', submitEmailCode);
+    $('emailCodeInput').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitEmailCode();
+      }
+    });
+    $('btnExportAccounts').addEventListener('click', exportAccounts);
+    $('btnImportAccounts').addEventListener('click', () => {
+      if (!$('btnImportAccounts').disabled) $('importFile').click();
+    });
+    $('importFile').addEventListener('change', handleImportFile);
 
     $('accounts').addEventListener('click', (ev) => {
       if (ev.target.closest('[data-login]')) {

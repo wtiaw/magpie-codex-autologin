@@ -6,6 +6,7 @@ import { PROJECT_ROOT, sleep } from './config.mjs';
 import { startAddCodex } from './magpie.mjs';
 import { TotpService } from './totp.mjs';
 import { fetchSmsText, pollSmsCode } from './sms.mjs';
+import { fetchEmailCodeText, pollEmailCode } from './email.mjs';
 
 const CALLBACK_RE = /^http:\/\/localhost:1455\/auth\/callback/i;
 
@@ -175,10 +176,11 @@ function resolveNoopBrowser(cfg) {
 }
 
 export class LoginRunner {
-  constructor(cfg, { log = () => {}, onStep = () => {}, showBrowser } = {}) {
+  constructor(cfg, { log = () => {}, onStep = () => {}, showBrowser, requestEmailCode } = {}) {
     this.cfg = cfg;
     this.log = log;
     this.onStep = onStep;
+    this.requestEmailCode = typeof requestEmailCode === 'function' ? requestEmailCode : null;
     this.showBrowser = showBrowser === undefined ? cfg.showBrowser : showBrowser;
     this.proxy = cfg.proxy ? { server: cfg.proxy, bypass: 'localhost,127.0.0.1,::1' } : undefined;
     this.browser = null;
@@ -189,6 +191,7 @@ export class LoginRunner {
     this.totp = new TotpService({ getTotpContext: () => this.getTotpContext(), log: (m) => this.log(m) });
     this.addSession = null;
     this.cancelRequested = false;
+    this.awaitingEmailCode = null;
     const configuredAttempts = Number(cfg.loginMaxAttempts);
     this.loginMaxAttempts = Number.isFinite(configuredAttempts) && configuredAttempts > 0
       ? Math.min(5, Math.round(configuredAttempts))
@@ -256,6 +259,12 @@ export class LoginRunner {
 
   async cancel() {
     this.cancelRequested = true;
+    if (this.awaitingEmailCode) {
+      const pending = this.awaitingEmailCode;
+      this.awaitingEmailCode = null;
+      clearTimeout(pending.timer);
+      pending.reject(new Error('已取消登录'));
+    }
     if (this.addSession) {
       try {
         this.addSession.kill();
@@ -303,6 +312,35 @@ export class LoginRunner {
       if (!result || !isRetryableLoginFailure(result.message)) break;
     }
     return last;
+  }
+
+  waitForEmailCode(email, timeoutMs) {
+    if (this.awaitingEmailCode) {
+      const previous = this.awaitingEmailCode;
+      this.awaitingEmailCode = null;
+      clearTimeout(previous.timer);
+      previous.reject(new Error('新的邮箱验证码请求已开始'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.awaitingEmailCode && this.awaitingEmailCode.timer === timer) {
+          this.awaitingEmailCode = null;
+        }
+        reject(new Error(`等待邮箱验证码超时（${Math.round(timeoutMs / 1000)} 秒）`));
+      }, timeoutMs);
+      this.awaitingEmailCode = { email, requestedAt: Date.now(), timer, resolve, reject };
+    });
+  }
+
+  submitEmailCode(code) {
+    const clean = String(code == null ? '' : code).replace(/\D/g, '');
+    if (!/^\d{4,8}$/.test(clean)) return { ok: false, error: '请输入邮箱中收到的数字验证码' };
+    const pending = this.awaitingEmailCode;
+    if (!pending) return { ok: false, error: '当前没有等待输入的邮箱验证码' };
+    this.awaitingEmailCode = null;
+    clearTimeout(pending.timer);
+    pending.resolve(clean);
+    return { ok: true };
   }
 
   async loginAccount(account) {
@@ -355,6 +393,10 @@ export class LoginRunner {
       if (account.smsUrl) {
         smsBaseline = await fetchSmsText(account.smsUrl, { requestContext: ctx.request }).catch(() => '');
       }
+      let emailCodeBaseline = '';
+      if (account.emailCodeUrl) {
+        emailCodeBaseline = await fetchEmailCodeText(account.emailCodeUrl, { requestContext: ctx.request }).catch(() => '');
+      }
 
       let callbackUrl = '';
       const onRequest = (req) => {
@@ -372,7 +414,7 @@ export class LoginRunner {
       });
 
       const timeoutMs = Math.max(60, this.cfg.loginTimeoutSec || 120) * 1000;
-      const deadline = Date.now() + timeoutMs;
+      let deadline = Date.now() + timeoutMs;
 
       let emailSubmitted = false;
       let emailSubmittedAt = 0;
@@ -383,6 +425,8 @@ export class LoginRunner {
       let totpAttempts = 0;
       let smsAttempts = 0;
       let lastSmsSubmitAt = 0;
+      let emailCodeAttempts = 0;
+      let lastEmailCodeSubmitAt = 0;
       let phoneSubmitted = false;
       let phoneSubmittedAt = 0;
       let phoneAttempts = 0;
@@ -601,7 +645,52 @@ export class LoginRunner {
             continue;
           }
           if (emailLike) {
-            throw new Error('登录要求邮箱验证码（Check your inbox），当前未配置邮箱读取，无法自动完成');
+            if (!codeInput) {
+              await sleep(500);
+              continue;
+            }
+            if (Date.now() - lastEmailCodeSubmitAt < 5000) {
+              await sleep(500);
+              continue;
+            }
+            const err = findErrorLine(text);
+            if (emailCodeAttempts > 0 && err) this.log(`[${email}] 上次邮箱验证码未通过: ${err}`, 'warn');
+            if (emailCodeAttempts >= 3) throw new Error('邮箱验证码多次未通过');
+            const emailTimeoutMs = Math.max(30, this.cfg.emailCodeTimeoutSec || 180) * 1000;
+            this.onStep('email-code', '等待邮箱验证码…');
+            let code = '';
+            if (account.emailCodeUrl) {
+              this.log(`[${email}] 正在通过邮箱验证码链接自动获取验证码…`, 'info');
+              code = await pollEmailCode({
+                emailCodeUrl: account.emailCodeUrl,
+                baseline: emailCodeBaseline,
+                timeoutMs: emailTimeoutMs,
+                requestContext: ctx.request,
+                log: (m) => this.log(`[${email}] ${m}`),
+              });
+              emailCodeBaseline = await fetchEmailCodeText(account.emailCodeUrl, { requestContext: ctx.request }).catch(
+                () => emailCodeBaseline,
+              );
+            } else {
+              this.log(`[${email}] 登录要求邮箱验证码（Check your inbox），请在界面输入收到的数字验证码…`, 'warn');
+              this.onStep('email-code', '等待输入邮箱验证码…');
+              code = this.requestEmailCode
+                ? await this.requestEmailCode({ email, account, attempt: emailCodeAttempts + 1, timeoutMs: emailTimeoutMs })
+                : await this.waitForEmailCode(email, emailTimeoutMs);
+            }
+            if (this.cancelRequested) throw new Error('已取消登录');
+            const cleanCode = String(code || '').replace(/\D/g, '');
+            if (!/^\d{4,8}$/.test(cleanCode)) throw new Error('邮箱验证码格式无效');
+            // 等待人工输入可能超过常规登录超时，提交前把剩余时间补回来
+            deadline = Math.max(deadline, Date.now() + 90000);
+            await page.locator('input[name=code], input[autocomplete=one-time-code]').first().fill(cleanCode);
+            await clickContinue(page);
+            emailCodeAttempts += 1;
+            lastEmailCodeSubmitAt = Date.now();
+            this.log(`[${email}] 已填写邮箱验证码（第 ${emailCodeAttempts} 次尝试），等待跳转…`, 'info');
+            this.onStep('email-code-submitted', '已提交邮箱验证码');
+            await sleep(900);
+            continue;
           }
           throw new Error(`登录要求输入验证码，但无法识别验证码类型（${title || curUrl}）`);
         }
@@ -661,6 +750,12 @@ export class LoginRunner {
       }
       return { ok: false, email, message };
     } finally {
+      if (this.awaitingEmailCode) {
+        const pending = this.awaitingEmailCode;
+        this.awaitingEmailCode = null;
+        clearTimeout(pending.timer);
+        pending.reject(new Error('登录已结束'));
+      }
       if (this.addSession === add) this.addSession = null;
       if (ctx) await ctx.close().catch(() => {});
     }

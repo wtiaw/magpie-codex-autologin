@@ -16,6 +16,7 @@ const DEFAULT_CONFIG = {
   loginTimeoutSec: 120,
   loginMaxAttempts: 2,
   smsTimeoutSec: 120,
+  emailCodeTimeoutSec: 180,
 };
 
 function isFile(p) {
@@ -154,6 +155,7 @@ export function loadConfig(overrides = {}) {
   const loginAttempts = Number(cfg.loginMaxAttempts);
   cfg.loginMaxAttempts = Number.isFinite(loginAttempts) && loginAttempts > 0 ? Math.min(5, Math.round(loginAttempts)) : 2;
   cfg.smsTimeoutSec = Number(cfg.smsTimeoutSec) || 120;
+  cfg.emailCodeTimeoutSec = Number(cfg.emailCodeTimeoutSec) || 180;
   return cfg;
 }
 

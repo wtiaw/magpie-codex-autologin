@@ -8,6 +8,8 @@ import {
   ensureAccountsStore,
   upsertAccount,
   removeAccount,
+  exportAccountsPayload,
+  importAccounts,
 } from './src/credentials.mjs';
 import {
   getMagpieRuntime,
@@ -125,7 +127,16 @@ function collectState() {
     accounts,
     extraCodexAccounts,
     magpie: state.runtime || { running: false, url: '', version: '' },
-    job: { ...state.job, results: [...state.job.results] },
+    job: {
+      ...state.job,
+      results: [...state.job.results],
+      awaitingEmailCode: state.runner && state.runner.awaitingEmailCode
+        ? {
+            email: state.runner.awaitingEmailCode.email || state.job.currentEmail || '',
+            requestedAt: state.runner.awaitingEmailCode.requestedAt || 0,
+          }
+        : null,
+    },
     logs: state.logs.slice(-250),
     lastRefresh: state.refreshInfo,
     settings: {
@@ -339,6 +350,21 @@ async function handleRequest(req, res) {
       sendJson(res, 400, { error: '缺少 email 或 scope=expired' });
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/api/email-code') {
+      const body = await readBody(req);
+      if (!state.runner || !state.job.running) {
+        sendJson(res, 409, { error: '当前没有进行中的登录任务' });
+        return;
+      }
+      const result = state.runner.submitEmailCode(body.code);
+      if (!result.ok) {
+        sendJson(res, 400, { error: result.error || '邮箱验证码无效' });
+        return;
+      }
+      addLog(`已提交邮箱验证码，等待页面跳转…`, 'info');
+      sendJson(res, 200, { ok: true, state: collectState() });
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/accounts') {
       const body = await readBody(req);
       if (state.job.running) {
@@ -352,6 +378,7 @@ async function handleRequest(req, res) {
         originalEmail: body.originalEmail,
         password: body.password,
         totp: body.totp,
+        emailCodeUrl: body.emailCodeUrl,
       });
       if (!result.ok) {
         sendJson(res, result.status || 400, { error: result.error || '保存失败' });
@@ -366,6 +393,40 @@ async function handleRequest(req, res) {
         'success',
       );
       sendJson(res, 200, { ok: true, action: result.action, state: collectState() });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/accounts/export') {
+      const store = loadAccountsStore(cfg);
+      const payload = exportAccountsPayload(store.accounts);
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const filename = `magpie-codex-accounts-${stamp}.json`;
+      const body = JSON.stringify(payload, null, 2) + '\n';
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+      });
+      res.end(body);
+      addLog(`已导出 ${payload.accounts.length} 个账号（文件包含明文密码与 2FA，请妥善保管）`, 'info');
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/import') {
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再导入账号' });
+        return;
+      }
+      const body = await readBody(req);
+      const result = importAccounts(cfg, { content: body.content });
+      if (!result.ok) {
+        sendJson(res, 400, { error: result.error || '导入失败', errors: result.errors || [] });
+        return;
+      }
+      addLog(`已导入账号: 新增 ${result.added} 个，更新 ${result.updated} 个，当前共 ${result.total} 个`, 'success');
+      for (const err of result.errors || []) addLog(`导入提示: ${err}`, 'warn');
+      sendJson(res, 200, { ok: true, ...result, state: collectState() });
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/delete') {

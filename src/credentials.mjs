@@ -54,6 +54,15 @@ function classifyToken(raw, ctx) {
     if (/sms/i.test(u.hostname) || /sms/i.test(u.pathname)) {
       return { type: 'smsUrl', value: t };
     }
+    let decoded = '';
+    try {
+      decoded = decodeURIComponent(u.hostname + u.pathname);
+    } catch {
+      decoded = u.hostname + u.pathname;
+    }
+    if (/(^|[./_-])(email|mail|inbox)([./_-]|$)/i.test(decoded)) {
+      return { type: 'emailCodeUrl', value: t };
+    }
     return { type: 'url', value: t };
   }
   if (/^\+\d{5,15}$/.test(t) || /^1\d{10}$/.test(t)) {
@@ -94,6 +103,7 @@ export function parseCredentialLine(rawLine, lineNumber) {
     totpSecret: '',
     phone: '',
     smsUrl: '',
+    emailCodeUrl: '',
     rawFields: tokens.length,
   };
 
@@ -109,6 +119,7 @@ export function parseCredentialLine(rawLine, lineNumber) {
     else if (kind.type === 'totpToken' && !account.totpUrl) account.totpUrl = `https://2fa.run/2fa/${kind.value}`;
     else if (kind.type === 'phone' && !account.phone) account.phone = kind.value;
     else if (kind.type === 'smsUrl' && !account.smsUrl) account.smsUrl = kind.value;
+    else if (kind.type === 'emailCodeUrl' && !account.emailCodeUrl) account.emailCodeUrl = kind.value;
     else if (kind.type === 'url' && !account.totpUrl && /2fa|totp|otp/i.test(kind.value)) account.totpUrl = kind.value;
   }
 
@@ -159,6 +170,7 @@ export function publicAccount(account) {
     hasPassword: Boolean(account.password),
     hasTotp: account.totpKind !== 'none',
     hasSms: Boolean(account.smsUrl),
+    hasEmailCode: Boolean(account.emailCodeUrl),
     hasPhone: Boolean(account.phone),
     phoneMasked: account.phone ? account.phone.replace(/\d(?=\d{4})/g, '*') : '',
   };
@@ -187,6 +199,7 @@ function accountFromRecord(item, index) {
     totpSecret: String(item.totpSecret || '').trim().toUpperCase(),
     phone: String(item.phone || '').trim(),
     smsUrl: String(item.smsUrl || '').trim(),
+    emailCodeUrl: String(item.emailCodeUrl || '').trim(),
   };
   acc.totpKind = acc.totpUrl ? '2fa.run' : acc.totpSecret ? 'secret' : 'none';
   return acc;
@@ -236,6 +249,7 @@ export function saveAccountsStore(cfg, accounts) {
       totpSecret: a.totpSecret || '',
       phone: a.phone || '',
       smsUrl: a.smsUrl || '',
+      emailCodeUrl: a.emailCodeUrl || '',
     })),
   };
   const tmp = `${file}.tmp-${process.pid}`;
@@ -274,7 +288,7 @@ export function ensureAccountsStore(cfg) {
   return loadAccountsStore(cfg);
 }
 
-export function validateAccountFields({ email, password, totp }) {
+export function validateAccountFields({ email, password, totp, emailCodeUrl }) {
   const errors = [];
   const cleanEmail = String(email ?? '').trim();
   if (!cleanEmail) errors.push('请填写邮箱');
@@ -290,7 +304,16 @@ export function validateAccountFields({ email, password, totp }) {
       totpKind = k.type;
     }
   }
-  return { ok: errors.length === 0, errors, email: cleanEmail, password: pass, totpRaw, totpKind };
+  const codeUrl = String(emailCodeUrl ?? '').trim();
+  if (codeUrl) {
+    try {
+      const u = new URL(codeUrl);
+      if (!/^https?:$/.test(u.protocol)) throw new Error('protocol');
+    } catch {
+      errors.push('邮箱验证码链接格式不正确，需为 http(s) 链接');
+    }
+  }
+  return { ok: errors.length === 0, errors, email: cleanEmail, password: pass, totpRaw, totpKind, emailCodeUrl: codeUrl };
 }
 
 function applyTotpInput(acc, totpRaw) {
@@ -307,7 +330,7 @@ function applyTotpInput(acc, totpRaw) {
   else if (k.type === 'totpToken') acc.totpUrl = `https://2fa.run/2fa/${k.value}`;
 }
 
-export function upsertAccount(cfg, { mode = 'add', email, originalEmail, password, totp }) {
+export function upsertAccount(cfg, { mode = 'add', email, originalEmail, password, totp, emailCodeUrl }) {
   let store;
   try {
     store = ensureAccountsStore(cfg);
@@ -315,7 +338,7 @@ export function upsertAccount(cfg, { mode = 'add', email, originalEmail, passwor
     return { ok: false, error: `无法读取账号配置: ${e.message}` };
   }
   const accounts = store.accounts.slice();
-  const v = validateAccountFields({ email, password, totp });
+  const v = validateAccountFields({ email, password, totp, emailCodeUrl });
   const isUpdate = mode === 'update';
   if (!v.ok) return { ok: false, error: v.errors.join('；') };
   const idx = isUpdate ? accounts.findIndex((a) => a.emailLower === String(originalEmail ?? '').toLowerCase()) : -1;
@@ -337,6 +360,7 @@ export function upsertAccount(cfg, { mode = 'add', email, originalEmail, passwor
     totpSecret: base?.totpSecret || '',
     phone: base?.phone || '',
     smsUrl: base?.smsUrl || '',
+    emailCodeUrl: v.emailCodeUrl || base?.emailCodeUrl || '',
   };
   applyTotpInput(rec, v.totpRaw);
   rec.totpKind = rec.totpUrl ? '2fa.run' : rec.totpSecret ? 'secret' : 'none';
@@ -372,4 +396,184 @@ export function removeAccount(cfg, email) {
     return { ok: false, error: `保存账号配置失败: ${e.message}` };
   }
   return { ok: true, email: String(email).trim() };
+}
+
+export function exportAccountsPayload(accounts) {
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    accounts: (accounts || []).map((a) => ({
+      email: a.email,
+      password: a.password,
+      totpUrl: a.totpUrl || '',
+      totpSecret: a.totpSecret || '',
+      phone: a.phone || '',
+      smsUrl: a.smsUrl || '',
+      emailCodeUrl: a.emailCodeUrl || '',
+    })),
+  };
+}
+
+function normalizeImportedRecord(item, index) {
+  if (!item || typeof item !== 'object') throw new Error(`第 ${index + 1} 个账号记录格式错误`);
+  const email = String(item.email ?? '').trim();
+  if (!EMAIL_RE.test(email)) throw new Error(`第 ${index + 1} 个账号邮箱格式不合法: ${email}`);
+  const password = String(item.password ?? '');
+  if (!password) throw new Error(`第 ${index + 1} 个账号缺少密码`);
+  let totpUrl = String(item.totpUrl ?? '').trim();
+  let totpSecret = String(item.totpSecret ?? '').trim().toUpperCase();
+  const rawTotp = String(item.totp ?? '').trim();
+  if (rawTotp) {
+    const k = classifyToken(rawTotp);
+    if (!k || !['totpUrl', 'totpSecretWithUrl', 'totpSecret', 'totpToken'].includes(k.type)) {
+      throw new Error(`第 ${index + 1} 个账号 2FA 格式无法识别`);
+    }
+    if (k.type === 'totpUrl') totpUrl = k.value;
+    else if (k.type === 'totpSecretWithUrl') {
+      totpUrl = k.url;
+      totpSecret = k.value;
+    } else if (k.type === 'totpSecret') totpSecret = k.value;
+    else if (k.type === 'totpToken') totpUrl = `https://2fa.run/2fa/${k.value}`;
+  } else if (totpSecret && !isBase32Secret(totpSecret)) {
+    throw new Error(`第 ${index + 1} 个账号 2FA 密钥格式不合法`);
+  }
+  if (!totpUrl && !totpSecret) throw new Error(`第 ${index + 1} 个账号缺少 2FA`);
+  if (totpUrl) {
+    try {
+      const u = new URL(totpUrl);
+      if (!/^https?:$/.test(u.protocol)) throw new Error('protocol');
+    } catch {
+      throw new Error(`第 ${index + 1} 个账号 2FA 链接格式不正确`);
+    }
+  }
+  const phoneRaw = String(item.phone ?? '').trim();
+  const phone = phoneRaw && (/^\+\d{5,15}$/.test(phoneRaw) || /^1\d{10}$/.test(phoneRaw))
+    ? phoneRaw.startsWith('+')
+      ? phoneRaw
+      : '+' + phoneRaw
+    : '';
+  const readUrl = (value, label) => {
+    const s = String(value ?? '').trim();
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      if (!/^https?:$/.test(u.protocol)) throw new Error('protocol');
+    } catch {
+      throw new Error(`第 ${index + 1} 个账号${label}格式不正确`);
+    }
+    return s;
+  };
+  return {
+    email,
+    emailLower: email.toLowerCase(),
+    password,
+    totpUrl,
+    totpSecret,
+    totpKind: totpUrl ? '2fa.run' : totpSecret ? 'secret' : 'none',
+    phone,
+    smsUrl: readUrl(item.smsUrl, '短信接码链接'),
+    emailCodeUrl: readUrl(item.emailCodeUrl, '邮箱验证码链接'),
+  };
+}
+
+export function parseAccountsImport(text) {
+  const raw = String(text || '').replace(/^\uFEFF/, '').trim();
+  if (!raw) return { format: 'unknown', accounts: [], errors: ['导入内容为空'] };
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {
+      return { format: 'json', accounts: [], errors: [`JSON 解析失败: ${e.message}`] };
+    }
+    const list = Array.isArray(data) ? data : data && Array.isArray(data.accounts) ? data.accounts : null;
+    if (!list) return { format: 'json', accounts: [], errors: ['JSON 中没有 accounts 数组'] };
+    const accounts = [];
+    const errors = [];
+    const seen = new Set();
+    list.forEach((item, idx) => {
+      try {
+        const acc = normalizeImportedRecord(item, idx);
+        if (seen.has(acc.emailLower)) throw new Error(`第 ${idx + 1} 个账号邮箱重复: ${acc.email}`);
+        seen.add(acc.emailLower);
+        accounts.push(acc);
+      } catch (e) {
+        errors.push(e.message);
+      }
+    });
+    return { format: 'json', accounts, errors };
+  }
+
+  const legacy = parseCredentialsText(raw);
+  const accounts = [];
+  const errors = [...legacy.errors];
+  for (const a of legacy.accounts) {
+    if (!a.totpUrl && !a.totpSecret) {
+      errors.push(`第 ${a.lineNumber} 行账号缺少 2FA: ${a.email}`);
+      continue;
+    }
+    accounts.push({
+      email: a.email,
+      emailLower: a.emailLower,
+      password: a.password,
+      totpUrl: a.totpUrl || '',
+      totpSecret: a.totpSecret || '',
+      totpKind: a.totpKind,
+      phone: a.phone || '',
+      smsUrl: a.smsUrl || '',
+      emailCodeUrl: a.emailCodeUrl || '',
+    });
+  }
+  return { format: 'legacy', accounts, errors };
+}
+
+export function importAccounts(cfg, { content } = {}) {
+  let store;
+  try {
+    store = ensureAccountsStore(cfg);
+  } catch (e) {
+    return { ok: false, added: 0, updated: 0, total: 0, errors: [], error: `无法读取账号配置: ${e.message}` };
+  }
+  const parsed = parseAccountsImport(content);
+  const errors = [...parsed.errors];
+  if (!parsed.accounts.length) {
+    return {
+      ok: false,
+      added: 0,
+      updated: 0,
+      total: store.accounts.length,
+      errors,
+      error: errors[0] || '没有可导入的有效账号',
+    };
+  }
+  const accounts = store.accounts.slice();
+  let added = 0;
+  let updated = 0;
+  for (const incoming of parsed.accounts) {
+    const idx = accounts.findIndex((a) => a.emailLower === incoming.emailLower);
+    const rec = { ...incoming, lineNumber: idx >= 0 ? idx + 1 : accounts.length + 1 };
+    if (idx >= 0) {
+      accounts[idx] = rec;
+      updated += 1;
+    } else {
+      accounts.push(rec);
+      added += 1;
+    }
+  }
+  accounts.forEach((a, i) => {
+    a.lineNumber = i + 1;
+  });
+  try {
+    saveAccountsStore(cfg, accounts);
+  } catch (e) {
+    return {
+      ok: false,
+      added,
+      updated,
+      total: store.accounts.length,
+      errors,
+      error: `保存账号配置失败: ${e.message}`,
+    };
+  }
+  return { ok: true, added, updated, total: accounts.length, errors, format: parsed.format };
 }

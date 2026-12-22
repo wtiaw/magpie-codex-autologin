@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { PROJECT_ROOT, loadConfig } from './src/config.mjs';
 import { loadAccountsStore } from './src/credentials.mjs';
 import {
@@ -259,6 +260,26 @@ async function main() {
       log: (text, level = 'info') => consoleLog(level, text),
       onStep: () => {},
       showBrowser: cfg.showBrowser,
+      requestEmailCode: async ({ email, timeoutMs }) => {
+        consoleLog('warn', `[${email}] 登录要求邮箱验证码（Check your inbox），请输入邮件中收到的数字验证码…`);
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        let timer = null;
+        try {
+          const answer = await Promise.race([
+            rl.question('邮箱验证码: '),
+            new Promise((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`等待邮箱验证码超时（${Math.round(timeoutMs / 1000)} 秒）`)),
+                timeoutMs,
+              );
+            }),
+          ]);
+          return String(answer || '').trim();
+        } finally {
+          if (timer) clearTimeout(timer);
+          rl.close();
+        }
+      },
     });
     let cancelled = false;
     const onSig = async () => {

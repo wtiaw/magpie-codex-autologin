@@ -6,5 +6,6 @@
   "proxy": "",
   "loginTimeoutSec": 120,
   "loginMaxAttempts": 2,
-  "smsTimeoutSec": 120
+  "smsTimeoutSec": 120,
+  "emailCodeTimeoutSec": 180
 }
