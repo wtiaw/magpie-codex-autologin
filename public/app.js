@@ -196,6 +196,7 @@
           `<span class="badge badge-line">${escapeHtml(providerLabel)}</span>`,
           m.hasPassword ? '<span class="badge badge-blue">密码</span>' : '',
           m.canOAuth ? '<span class="badge badge-blue">OAuth</span>' : '',
+          m.boundAccount ? `<span class="badge badge-orange" title="已绑定 OpenAI 账号，不能再次用于换绑">已绑定 → ${escapeHtml(m.boundAccount)}</span>` : '',
         ]
           .filter(Boolean)
           .join('');
@@ -208,7 +209,7 @@
             </div>
             <div class="mailbox-actions">
               <button type="button" class="btn btn-sm" data-mailbox-verify="${escapeHtml(m.email)}" ${busy || checking ? 'disabled' : ''}>${checking ? '验证中…' : '验证收信'}</button>
-              <button type="button" class="btn btn-sm btn-remove" data-mailbox-delete="${escapeHtml(m.email)}" ${busy ? 'disabled' : ''}>移除</button>
+              ${m.boundAccount ? '' : `<button type="button" class="btn btn-sm btn-remove" data-mailbox-delete="${escapeHtml(m.email)}" ${busy ? 'disabled' : ''}>移除</button>`}
             </div>
           </div>`;
       })
@@ -663,6 +664,7 @@
     sel.innerHTML =
       '<option value="">手动填写 / 不选择邮箱库</option>' +
       list
+        .filter((m) => !m.boundAccount)
         .map((m) => {
           const tag = m.provider === 'gmail' ? 'Gmail' : m.provider === 'outlook' ? (m.canOAuth ? 'Outlook OAuth' : 'Outlook') : m.provider === 'icloud' ? 'iCloud' : '其他';
           return `<option value="${escapeHtml(m.email)}">${escapeHtml(m.email)}（${escapeHtml(tag)}）</option>`;

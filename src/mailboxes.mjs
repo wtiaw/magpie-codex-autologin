@@ -46,6 +46,9 @@ function normalizeStoredMailbox(item, index) {
     password,
     clientId: String(item.clientId || '').trim(),
     refreshToken: String(item.refreshToken || '').trim(),
+    boundAccount: String(item.boundAccount || '').trim(),
+    boundEmail: String(item.boundEmail || '').trim(),
+    boundAt: String(item.boundAt || '').trim(),
   };
 }
 
@@ -90,6 +93,9 @@ export function saveMailboxStore(cfg, mailboxes) {
       password: m.password,
       clientId: m.clientId || '',
       refreshToken: m.refreshToken || '',
+      boundAccount: m.boundAccount || '',
+      boundEmail: m.boundEmail || '',
+      boundAt: m.boundAt || '',
     })),
   };
   const body = JSON.stringify(payload, null, 2) + '\n';
@@ -181,6 +187,9 @@ export function importMailboxes(cfg, { content } = {}) {
         password: incoming.password || base.password,
         clientId: incoming.clientId || base.clientId,
         refreshToken: incoming.refreshToken || base.refreshToken,
+        boundAccount: base.boundAccount || '',
+        boundEmail: base.boundEmail || '',
+        boundAt: base.boundAt || '',
       };
       updated += 1;
     } else {
@@ -216,9 +225,20 @@ export function upsertMailbox(cfg, mailbox) {
     password,
     clientId: String(mailbox.clientId || '').trim(),
     refreshToken: String(mailbox.refreshToken || '').trim(),
+    boundAccount: '',
+    boundEmail: '',
+    boundAt: '',
   };
   const idx = mailboxes.findIndex((m) => m.emailLower === rec.emailLower);
-  if (idx >= 0) mailboxes[idx] = rec;
+  if (idx >= 0) {
+    const base = mailboxes[idx];
+    mailboxes[idx] = {
+      ...rec,
+      boundAccount: base.boundAccount || '',
+      boundEmail: base.boundEmail || '',
+      boundAt: base.boundAt || '',
+    };
+  }
   else mailboxes.push(rec);
   try {
     saveMailboxStore(cfg, mailboxes);
@@ -280,6 +300,10 @@ export function publicMailbox(mailbox) {
     hasClientId: Boolean(mailbox.clientId),
     hasRefreshToken: Boolean(mailbox.refreshToken),
     canOAuth: Boolean(mailbox.clientId && mailbox.refreshToken),
+    boundAccount: mailbox.boundAccount || '',
+    boundEmail: mailbox.boundEmail || '',
+    boundAt: mailbox.boundAt || '',
+    inUse: Boolean(mailbox.boundAccount),
   };
 }
 
@@ -301,4 +325,30 @@ export function mergeMailboxCredentials(cfg, email, input = {}) {
     clientId: pick(input.clientId, existing && existing.clientId),
     refreshToken: pick(input.refreshToken, existing && existing.refreshToken),
   };
+}
+
+export function markMailboxBound(cfg, email, { boundAccount, boundEmail } = {}) {
+  const target = String(email || '').trim().toLowerCase();
+  const account = String(boundAccount || '').trim();
+  if (!target || !account) return { ok: false, error: '缺少邮箱或绑定账号信息' };
+  const store = loadMailboxStore(cfg);
+  const mailboxes = store.mailboxes.slice();
+  const idx = mailboxes.findIndex((m) => m.emailLower === target);
+  if (idx < 0) return { ok: false, error: '邮箱库中找不到该邮箱' };
+  const base = mailboxes[idx];
+  if (base.boundAccount && base.boundAccount.toLowerCase() !== account.toLowerCase()) {
+    return { ok: false, error: `该邮箱已绑定账号 ${base.boundAccount}` };
+  }
+  mailboxes[idx] = {
+    ...base,
+    boundAccount: account,
+    boundEmail: String(boundEmail || base.email || '').trim(),
+    boundAt: base.boundAt || new Date().toISOString(),
+  };
+  try {
+    saveMailboxStore(cfg, mailboxes);
+  } catch (e) {
+    return { ok: false, error: `保存邮箱库失败: ${e.message}` };
+  }
+  return { ok: true, mailbox: mailboxes[idx] };
 }

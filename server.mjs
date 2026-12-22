@@ -30,6 +30,7 @@ import {
   upsertMailbox,
   mergeMailboxCredentials,
   mailboxProvider,
+  markMailboxBound,
 } from './src/mailboxes.mjs';
 import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode } from './src/outlook.mjs';
 import { getAppVersion, checkForUpdates } from './src/update.mjs';
@@ -318,6 +319,10 @@ async function completeRebind(pendingRebind, code) {
   state.rebinds.delete(oldKey);
   const renamed = renameAccountEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
   const magpieUpdated = updateMagpieLoginEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
+  const bound = markMailboxBound(cfg, pendingRebind.newEmail, {
+    boundAccount: pendingRebind.oldEmail,
+    boundEmail: pendingRebind.newEmail,
+  });
   state.refreshFailed.delete(oldKey);
   state.accountBans.delete(oldKey);
   const newKey = pendingRebind.newEmail.toLowerCase();
@@ -330,6 +335,11 @@ async function completeRebind(pendingRebind, code) {
   }
   if (!magpieUpdated) {
     message += '；请在 Magpie 中重新登录新邮箱';
+  }
+  if (bound.ok) {
+    addLog(`邮箱库已标记绑定: ${pendingRebind.newEmail} → 账号 ${pendingRebind.oldEmail}（不可重复使用）`, 'success');
+  } else {
+    addLog(`[${pendingRebind.oldEmail}] 换绑成功但标记邮箱库绑定失败: ${bound.error}`, 'warn');
   }
   addLog(
     `[${pendingRebind.oldEmail}] 换绑邮箱成功: ${pendingRebind.newEmail}${magpieUpdated ? '（Magpie 账号已同步）' : '（请重新登录 Magpie）'}`,
@@ -542,6 +552,13 @@ async function handleRequest(req, res) {
         return;
       }
       const body = await readBody(req);
+      const existingMailbox = findMailbox(cfg, body.email);
+      if (existingMailbox && existingMailbox.boundAccount) {
+        sendJson(res, 409, {
+          error: `该邮箱已绑定账号 ${existingMailbox.boundAccount}，不能移除或重复使用`,
+        });
+        return;
+      }
       const result = removeMailbox(cfg, body.email);
       if (!result.ok) {
         sendJson(res, 400, { error: result.error || '移除失败' });
@@ -579,6 +596,13 @@ async function handleRequest(req, res) {
       }
       if (creds.accounts.some((a) => a.emailLower === newEmail.toLowerCase())) {
         sendJson(res, 409, { error: '新邮箱已存在于账号配置中' });
+        return;
+      }
+      const existingMailbox = findMailbox(cfg, newEmail);
+      if (existingMailbox && existingMailbox.boundAccount) {
+        sendJson(res, 409, {
+          error: `该邮箱已绑定账号 ${existingMailbox.boundAccount}，不能重复用于换绑`,
+        });
         return;
       }
       const mailbox = mergeMailboxCredentials(cfg, newEmail, {

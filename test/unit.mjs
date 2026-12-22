@@ -33,6 +33,8 @@ import {
   removeMailbox,
   mergeMailboxCredentials,
   publicMailbox,
+  upsertMailbox,
+  markMailboxBound,
 } from '../src/mailboxes.mjs';
 import { outlookFingerprint, extractOutlookCode, hasOutlookOAuth } from '../src/outlook.mjs';
 import { getAppVersion, compareVersions, parseVersion } from '../src/update.mjs';
@@ -626,6 +628,27 @@ test('邮箱库导入、更新保留 OAuth 字段、合并凭据与移除', () =
   });
   assert.equal(manual.emailLower, 'c@outlook.com');
   assert.equal(manual.refreshToken, 'rt3');
+  const bound = markMailboxBound(mailCfg, 'a@outlook.com', {
+    boundAccount: 'old-account@gmail.com',
+    boundEmail: 'a@outlook.com',
+  });
+  assert.equal(bound.ok, true);
+  const pubBound = publicMailbox(findMailbox(mailCfg, 'a@outlook.com'));
+  assert.equal(pubBound.inUse, true);
+  assert.equal(pubBound.boundAccount, 'old-account@gmail.com');
+  assert.equal(
+    upsertMailbox(mailCfg, { email: 'a@outlook.com', password: 'pw-updated', clientId: 'cid1', refreshToken: 'rt1' }).ok,
+    true,
+  );
+  const keptBound = findMailbox(mailCfg, 'a@outlook.com');
+  assert.equal(keptBound.password, 'pw-updated');
+  assert.equal(keptBound.boundAccount, 'old-account@gmail.com');
+  importMailboxes(mailCfg, { content: 'a@outlook.com----pw-last' });
+  assert.equal(findMailbox(mailCfg, 'a@outlook.com').boundAccount, 'old-account@gmail.com');
+  assert.equal(
+    markMailboxBound(mailCfg, 'a@outlook.com', { boundAccount: 'other@gmail.com' }).ok,
+    false,
+  );
   assert.equal(removeMailbox(mailCfg, 'b@gmail.com').ok, true);
   assert.equal(loadMailboxStore(mailCfg).mailboxes.length, 1);
   assert.equal(findMailbox(mailCfg, 'a@outlook.com').email, 'a@outlook.com');
