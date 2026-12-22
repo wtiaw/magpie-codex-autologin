@@ -32,6 +32,7 @@ import {
   mailboxProvider,
 } from './src/mailboxes.mjs';
 import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode } from './src/outlook.mjs';
+import { getAppVersion, checkForUpdates } from './src/update.mjs';
 
 const cliArgs = process.argv.slice(2);
 const noOpen = cliArgs.includes('--no-open') || process.env.NO_OPEN === '1';
@@ -66,6 +67,7 @@ const state = {
   rebinds: new Map(),
   mailVerifyBusy: false,
   rebindBusy: false,
+  updateChecking: false,
   actualPort: cfg.port,
 };
 
@@ -146,6 +148,7 @@ function collectState() {
   applyAccountBans(accounts);
   return {
     now: Date.now(),
+    version: getAppVersion(),
     credentials: {
       filePath: credentials.filePath,
       exists: credentials.exists,
@@ -803,6 +806,27 @@ async function handleRequest(req, res) {
         addLog(`设置已更新: ${patch.showBrowser ? '登录时显示浏览器窗口' : '登录时无头运行浏览器（不显示任何窗口）'}`, 'info');
       }
       sendJson(res, 200, { ok: true, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/update/check') {
+      if (state.updateChecking) {
+        sendJson(res, 409, { ok: false, error: '正在检查更新，请稍候' });
+        return;
+      }
+      state.updateChecking = true;
+      try {
+        const result = await checkForUpdates(cfg);
+        if (!result.ok) {
+          addLog(result.error || '检查更新失败', 'warn');
+        } else if (result.hasUpdate) {
+          addLog(`发现新版本 v${result.latestVersion}（当前 v${result.currentVersion}）`, 'success');
+        } else {
+          addLog(`已是最新版本 v${result.currentVersion}`, 'info');
+        }
+        sendJson(res, 200, result);
+      } finally {
+        state.updateChecking = false;
+      }
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/cancel') {

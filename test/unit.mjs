@@ -35,6 +35,7 @@ import {
   publicMailbox,
 } from '../src/mailboxes.mjs';
 import { outlookFingerprint, extractOutlookCode, hasOutlookOAuth } from '../src/outlook.mjs';
+import { getAppVersion, compareVersions, parseVersion } from '../src/update.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -536,6 +537,18 @@ test('识别账号封禁提示', () => {
   assert.equal(isAccountBannedMessage('OpenAI 登录被拒绝（account_deactivated）: 账号已被封禁或停用'), true);
   assert.equal(isAccountBannedMessage('Your account has been suspended'), true);
   assert.equal(isAccountBannedMessage('提交密码后页面仍停留在密码页'), false);
+});
+
+console.log('版本与检查更新测试');
+test('版本号解析与比较', () => {
+  assert.deepEqual(parseVersion('v1.6.0').parts, [1, 6, 0]);
+  assert.equal(compareVersions('1.6.0', '1.5.0'), 1);
+  assert.equal(compareVersions('v1.5.0', '1.5.0'), 0);
+  assert.equal(compareVersions('1.10.0', '1.9.9'), 1);
+  assert.equal(compareVersions('1.5.0', '1.5.1'), -1);
+  assert.equal(compareVersions('1.5.0-beta', '1.5.0'), -1);
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(getAppVersion(), String(pkg.version));
 });
 
 console.log('邮箱库与 Outlook 收信测试');

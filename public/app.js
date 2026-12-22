@@ -306,6 +306,12 @@
       magpieEl.className = 'pill pill-bad';
       magpieEl.textContent = '未检测到运行中的 magpie';
     }
+    const versionEl = $('appVersion');
+    if (versionEl) {
+      const ver = data.version ? `v${data.version}` : 'v–';
+      versionEl.textContent = ver;
+      versionEl.title = `当前软件版本 ${ver}`;
+    }
 
     const warnings = [];
     if (data.credentials && data.credentials.errors && data.credentials.errors.length) {
@@ -821,6 +827,44 @@
     }
   }
 
+  function showUpdateNotice(res) {
+    const el = $('updateNotice');
+    const download = res.downloadUrl || res.releaseUrl;
+    el.innerHTML = `<div><strong>发现新版本 v${escapeHtml(res.latestVersion)}</strong>（当前 v${escapeHtml(res.currentVersion)}）</div>
+      <div class="update-actions">
+        <a class="btn btn-primary btn-sm" href="${escapeHtml(download)}" target="_blank" rel="noopener">下载新版本</a>
+        <a class="btn btn-secondary btn-sm" href="${escapeHtml(res.releaseUrl)}" target="_blank" rel="noopener">查看发布页</a>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnDismissUpdate">知道了</button>
+      </div>`;
+    el.classList.remove('hidden');
+    const dismiss = $('btnDismissUpdate');
+    if (dismiss) dismiss.addEventListener('click', () => el.classList.add('hidden'));
+  }
+
+  async function checkUpdate() {
+    const btn = $('btnCheckUpdate');
+    if (!btn || btn.disabled) return;
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '检查中…';
+    try {
+      const res = await api('/api/update/check', 'POST', {});
+      if (!res.ok) throw new Error(res.error || '检查更新失败');
+      if (res.hasUpdate) {
+        showUpdateNotice(res);
+        toast(`发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`, 'ok', 6000);
+      } else {
+        $('updateNotice').classList.add('hidden');
+        toast(`当前已是最新版本 v${res.currentVersion}`, 'ok', 5000);
+      }
+    } catch (e) {
+      toast(e.message || '检查更新失败', 'bad', 7000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
   async function verifyLibraryMailbox(email) {
     if (mailboxChecks.has(email)) return;
     mailboxChecks.add(email);
@@ -967,6 +1011,7 @@
   function bind() {
     $('btnRefresh').addEventListener('click', refreshStatus);
     $('btnLoginExpired').addEventListener('click', loginExpired);
+    $('btnCheckUpdate').addEventListener('click', checkUpdate);
     $('btnSubmitEmailCode').addEventListener('click', submitEmailCode);
     $('emailCodeInput').addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') {

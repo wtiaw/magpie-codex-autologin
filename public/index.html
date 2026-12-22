@@ -25,6 +25,8 @@
         </div>
         <div class="top-actions">
           <span id="magpieStatus" class="pill pill-muted">正在检测 magpie…</span>
+          <span id="appVersion" class="pill pill-muted" title="当前软件版本">v…</span>
+          <button id="btnCheckUpdate" class="btn btn-secondary btn-sm" type="button" title="检查 GitHub 最新版本">检查更新</button>
           <label class="switch" title="默认使用无头 Chrome，不显示任何浏览器窗口；开启后会显示浏览器窗口，便于处理 Cloudflare/短信验证">
             <input type="checkbox" id="showBrowser" />
             <span class="switch-track"></span>
@@ -34,6 +36,7 @@
       </header>
 
       <div id="warnings" class="warnings"></div>
+      <div id="updateNotice" class="update-notice hidden"></div>
 
       <section class="summary">
         <div class="card stat">
