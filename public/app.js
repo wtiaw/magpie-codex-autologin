@@ -166,6 +166,13 @@
       </div>`;
   }
 
+  function setHtmlIfChanged(el, html) {
+    if (!el) return;
+    if (el._lastHtml === html) return;
+    el._lastHtml = html;
+    el.innerHTML = html;
+  }
+
   function renderMailboxes(busy) {
     const list = (data && data.mailboxes) || [];
     const sub = $('mailboxesSub');
@@ -177,10 +184,10 @@
     const el = $('mailboxes');
     if (!el) return;
     if (!list.length) {
-      el.innerHTML = '<div class="empty">还没有邮箱，点击右上角「粘贴添加邮箱」。</div>';
+      setHtmlIfChanged(el, '<div class="empty">还没有邮箱，点击右上角「粘贴添加邮箱」。</div>');
       return;
     }
-    el.innerHTML = list
+    const html = list
       .map((m) => {
         const providerLabel =
           m.provider === 'gmail'
@@ -214,6 +221,7 @@
           </div>`;
       })
       .join('');
+    setHtmlIfChanged(el, html);
   }
 
   function renderJob(job) {
@@ -327,7 +335,7 @@
     if (job.running && data.settings && !data.settings.showBrowser) {
       warnings.push('登录正在无头浏览器中运行（不显示任何窗口，也不占用鼠标）；若长时间停在 Cloudflare 验证，可勾选右上角「显示登录浏览器」后重试。');
     }
-    $('warnings').innerHTML = warnings.map((w) => `<div class="warning-item">${escapeHtml(w)}</div>`).join('');
+    setHtmlIfChanged($('warnings'), warnings.map((w) => `<div class="warning-item">${escapeHtml(w)}</div>`).join(''));
 
     const showBrowserEl = $('showBrowser');
     if (document.activeElement !== showBrowserEl) {
@@ -343,9 +351,9 @@
 
     const accountsEl = $('accounts');
     if (!accounts.length) {
-      accountsEl.innerHTML = '<div class="empty">还没有配置账号，点击右上角「添加账号」添加邮箱、密码和 2FA 密钥。</div>';
+      setHtmlIfChanged(accountsEl, '<div class="empty">还没有配置账号，点击右上角「添加账号」添加邮箱、密码和 2FA 密钥。</div>');
     } else {
-      accountsEl.innerHTML = accounts.map((a) => renderAccount(a, job)).join('');
+      setHtmlIfChanged(accountsEl, accounts.map((a) => renderAccount(a, job)).join(''));
     }
 
     const busy = Boolean(job.running) || Boolean(job.starting);
