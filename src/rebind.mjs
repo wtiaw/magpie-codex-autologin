@@ -19,6 +19,59 @@ function shortBody(text, max = 260) {
     .slice(0, max);
 }
 
+export function describeChangeEmailError(status, json, text) {
+  const detail = json && typeof json === 'object' && json.detail !== undefined ? json.detail : json;
+  const code =
+    detail && typeof detail === 'object'
+      ? String(detail.code || (json && json.code) || '')
+      : String((json && json.code) || '');
+  const message =
+    detail && typeof detail === 'object'
+      ? String(detail.message || '')
+      : typeof detail === 'string'
+        ? detail
+        : '';
+  const param = detail && typeof detail === 'object' ? detail.param : '';
+  const haystack = `${code} ${message} ${text || ''}`;
+  if (code === 'sensitive_action_cooldown' || /暂缓|cooldown/i.test(haystack)) {
+    let when = '';
+    const ts = Number(param);
+    if (Number.isFinite(ts) && ts > 100000000000) {
+      const d = new Date(ts);
+      if (!Number.isNaN(d.getTime())) {
+        const pad = (n) => String(n).padStart(2, '0');
+        when = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      }
+    }
+    return {
+      code: code || 'sensitive_action_cooldown',
+      cooldownUntil: when,
+      retryable: false,
+      error: `OpenAI 限制：为保护账户安全，本次邮箱更改暂缓 24 小时${when ? `，预计 ${when} 后可再次尝试` : ''}（这是 OpenAI 的安全冷却，与当前登录状态无关）`,
+    };
+  }
+  if (status === 401 || /recent|reauth|re-auth/i.test(haystack)) {
+    return {
+      code: code || 'reauth_required',
+      retryable: false,
+      error: '换绑需要重新验证身份，请先点击“重新登录”完成一次登录后再试',
+    };
+  }
+  const body = shortBody(text);
+  if (message) {
+    return {
+      code,
+      retryable: false,
+      error: `换绑邮箱失败${code ? '（' + code + '）' : ''}: ${message}`,
+    };
+  }
+  return {
+    code,
+    retryable: false,
+    error: `换绑邮箱失败: HTTP ${status}${body ? ' ' + body : ''}`,
+  };
+}
+
 export function makeDeviceId(email) {
   const hash = crypto
     .createHash('sha256')
@@ -144,14 +197,8 @@ export async function beginChangeEmail(cfg, email, newEmail) {
     return { ok: false, error: `发送换绑验证码失败: ${e.message || e}` };
   }
   if (res.status !== 200) {
-    const body = shortBody(res.text);
-    if (res.status === 401 || res.status === 403 || /recent|reauth|re-auth/i.test(body)) {
-      return {
-        ok: false,
-        error: '换绑需要重新验证身份，请先点击“重新登录”完成一次登录后再试',
-      };
-    }
-    return { ok: false, error: `发送换绑验证码失败: HTTP ${res.status}${body ? ' ' + body : ''}` };
+    const info = describeChangeEmailError(res.status, res.json, res.text);
+    return { ok: false, error: info.error, code: info.code, cooldownUntil: info.cooldownUntil || '' };
   }
   return { ok: true, newEmail: cleanNew };
 }
@@ -173,8 +220,8 @@ export async function verifyChangeEmail(cfg, email, newEmail, code) {
     return { ok: false, error: `确认换绑失败: ${e.message || e}` };
   }
   if (res.status !== 200) {
-    const body = shortBody(res.text);
-    return { ok: false, error: `确认换绑失败: HTTP ${res.status}${body ? ' ' + body : ''}` };
+    const info = describeChangeEmailError(res.status, res.json, res.text);
+    return { ok: false, error: info.error, code: info.code };
   }
   return { ok: true, newEmail: cleanNew };
 }

@@ -24,7 +24,7 @@ import { parseSmsResponse } from '../src/sms.mjs';
 import { parseEmailCodeResponse } from '../src/email.mjs';
 import { emailProvider } from '../src/mailbox.mjs';
 import { isRetryableLoginFailure, isAccountBannedMessage, LoginRunner } from '../src/login.mjs';
-import { makeDeviceId, buildChangeEmailHeaders, findRebindToken } from '../src/rebind.mjs';
+import { makeDeviceId, buildChangeEmailHeaders, findRebindToken, describeChangeEmailError } from '../src/rebind.mjs';
 import {
   parseMailboxesText,
   importMailboxes,
@@ -531,6 +531,28 @@ test('构建换绑邮箱请求头并检查 Magpie 令牌状态', () => {
   assert.equal(ok.accountId, 'acct-123');
   assert.equal(findRebindToken(cfg, 'lapsed@example.com').ok, false);
   assert.equal(findRebindToken(cfg, 'missing@example.com').ok, false);
+});
+
+test('换绑接口错误区分 24 小时冷却与重新验证身份', () => {
+  const cooldown = describeChangeEmailError(
+    403,
+    {
+      detail: {
+        code: 'sensitive_action_cooldown',
+        message: '为保护账户安全，本次电子邮箱更改将暂缓 24 小时。',
+        param: '1798023024573',
+      },
+    },
+    '',
+  );
+  assert.equal(cooldown.code, 'sensitive_action_cooldown');
+  assert.match(cooldown.error, /24 小时/);
+  assert.match(cooldown.error, /与当前登录状态无关/);
+  assert.ok(cooldown.cooldownUntil);
+  const reauth = describeChangeEmailError(403, { detail: { code: 'reauth_required', message: 'recent auth required' } }, '');
+  assert.match(reauth.error, /重新验证身份/);
+  const other = describeChangeEmailError(400, { detail: { code: 'email_in_use', message: 'Email already in use' } }, '');
+  assert.match(other.error, /Email already in use/);
 });
 
 test('识别账号封禁提示', () => {
