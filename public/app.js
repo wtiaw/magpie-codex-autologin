@@ -7,6 +7,7 @@
   let toastTimer = null;
   let pendingDeleteEmail = '';
   let rebindContext = { email: '', newEmail: '' };
+  const mailChecks = new Set();
 
   function escapeHtml(v) {
     return String(v == null ? '' : v)
@@ -48,14 +49,14 @@
       .replace(/minutes?/gi, '分钟');
   }
 
-  function toast(message, kind = '') {
+  function toast(message, kind = '', duration = 3200) {
     const el = $('toast');
     el.textContent = message;
     el.className = 'toast show ' + kind;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       el.className = 'toast ' + kind;
-    }, 3200);
+    }, duration);
   }
 
   async function api(path, method = 'GET', body) {
@@ -137,6 +138,7 @@
     const needsLogin = acc.status === 'expired' || acc.status === 'not_added';
     const btnCls = needsLogin ? 'btn btn-primary login-btn' : 'btn btn-secondary login-btn';
     const btnLabel = isBusy ? (isActive ? '登录中…' : '等待中…') : needsLogin ? '重新登录' : '重新登录';
+    const isCheckingMail = mailChecks.has(acc.email);
     return `
       <div class="account ${isActive ? 'active' : ''}" data-email="${escapeHtml(acc.email)}">
         <div class="acc-main">
@@ -155,6 +157,7 @@
         <div class="acc-quota">${renderQuota(acc)}</div>
         <div class="acc-actions">
           <button type="button" class="${btnCls}" data-login="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>${btnLabel}</button>
+          <button type="button" class="btn btn-sm" data-mailcheck="${escapeHtml(acc.email)}" ${isBusy || isCheckingMail ? 'disabled' : ''} title="验证当前邮箱登录/取件接口和收件箱是否可访问">${isCheckingMail ? '验证中…' : '验证收信'}</button>
           <button type="button" class="btn btn-sm" data-rebind="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''} title="将 OpenAI 账号绑定邮箱更换为你的个人邮箱">换绑邮箱</button>
           <button type="button" class="btn btn-sm" data-edit="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>编辑</button>
           <button type="button" class="btn btn-remove btn-sm" data-delete="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>移除</button>
@@ -679,6 +682,29 @@
     }
   }
 
+  async function verifyMailbox(email, btn) {
+    if (mailChecks.has(email)) return;
+    mailChecks.add(email);
+    const oldText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '验证中…';
+    }
+    toast(`正在验证 ${email} 的邮箱收信，请稍候…`, '', 6000);
+    try {
+      const res = await api('/api/accounts/verify-mailbox', 'POST', { email });
+      toast(res.message || (res.ok ? '邮箱可以正常收信' : '邮箱验证失败'), res.ok ? 'ok' : 'bad', 8000);
+    } catch (e) {
+      toast(e.message || '邮箱验证失败', 'bad', 8000);
+    } finally {
+      mailChecks.delete(email);
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    }
+  }
+
   async function confirmDeleteAccount() {
     const email = pendingDeleteEmail;
     if (!email) return;
@@ -739,6 +765,12 @@
         const email = target.getAttribute('data-rebind');
         const acc = data && (data.accounts || []).find((a) => a.email.toLowerCase() === email.toLowerCase());
         if (acc) openRebindModal(acc);
+        return;
+      }
+      if (ev.target.closest('[data-mailcheck]')) {
+        const target = ev.target.closest('[data-mailcheck]');
+        if (target.disabled) return;
+        verifyMailbox(target.getAttribute('data-mailcheck'), target);
         return;
       }
       if (ev.target.closest('[data-delete]')) {

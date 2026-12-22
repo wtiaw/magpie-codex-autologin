@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -632,6 +633,54 @@ testAsync('等待邮箱验证码时可由界面提交并恢复登录流程', asy
   assert.equal(submitted.ok, true);
   assert.equal(await pending, '123456');
   assert.equal(fake.awaitingEmailCode, null);
+});
+testAsync('验证收信：邮箱取件链接可读取时返回成功', async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('OpenAI verification code is 482913');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  try {
+    const fake = {
+      ensureBrowser: async () => {
+        throw new Error('不应启动浏览器');
+      },
+      log: () => {},
+      isHeadless: true,
+      loginUserAgent: '',
+      cfg: { emailCodeTimeoutSec: 30 },
+      totp: null,
+    };
+    const res = await LoginRunner.prototype.verifyMailbox.call(fake, {
+      email: 'mail@example.com',
+      password: 'pw',
+      emailCodeUrl: `http://127.0.0.1:${port}/inbox`,
+    });
+    assert.equal(res.ok, true);
+    assert.match(res.message, /可正常访问/);
+    assert.match(res.message, /验证码/);
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+testAsync('验证收信：非 Gmail 且无取件链接时给出提示', async () => {
+  const fake = {
+    ensureBrowser: async () => {
+      throw new Error('不应启动浏览器');
+    },
+    log: () => {},
+    isHeadless: true,
+    loginUserAgent: '',
+    cfg: { emailCodeTimeoutSec: 30 },
+    totp: null,
+  };
+  const res = await LoginRunner.prototype.verifyMailbox.call(fake, {
+    email: 'user@icloud.com',
+    password: 'pw',
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.message, /暂不支持|验证码链接/);
 });
 for (const run of asyncTests) await run();
 

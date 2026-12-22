@@ -6,8 +6,8 @@ import { PROJECT_ROOT, sleep } from './config.mjs';
 import { startAddCodex } from './magpie.mjs';
 import { TotpService } from './totp.mjs';
 import { fetchSmsText, pollSmsCode } from './sms.mjs';
-import { fetchEmailCodeText, pollEmailCode } from './email.mjs';
-import { autoReadMailboxCode, emailProvider } from './mailbox.mjs';
+import { fetchEmailCodeText, pollEmailCode, parseEmailCodeResponse } from './email.mjs';
+import { autoReadMailboxCode, emailProvider, checkGmailAccess } from './mailbox.mjs';
 
 const CALLBACK_RE = /^http:\/\/localhost:1455\/auth\/callback/i;
 
@@ -348,6 +348,54 @@ export class LoginRunner {
       if (!result || !isRetryableLoginFailure(result.message)) break;
     }
     return last;
+  }
+
+  async verifyMailbox(account) {
+    const email = account.email;
+    if (account.emailCodeUrl) {
+      try {
+        const text = await fetchEmailCodeText(account.emailCodeUrl);
+        if (!String(text || '').trim()) {
+          return { ok: false, email, message: '邮箱取件接口返回为空，无法确认收信' };
+        }
+        const parsed = parseEmailCodeResponse(text);
+        if (parsed.empty) {
+          return { ok: true, email, message: '邮箱取件接口可正常访问（当前暂无新邮件）' };
+        }
+        if (parsed.code) {
+          return { ok: true, email, message: '邮箱取件接口可正常访问，已读取到 6 位验证码' };
+        }
+        return { ok: true, email, message: '邮箱取件接口可正常访问（已读取返回内容，未识别到验证码）' };
+      } catch (e) {
+        return { ok: false, email, message: `邮箱取件接口访问失败: ${e.message || e}` };
+      }
+    }
+    const provider = emailProvider(email);
+    if (provider !== 'gmail') {
+      return {
+        ok: false,
+        email,
+        message:
+          provider === 'icloud'
+            ? '暂不支持自动验证 iCloud 邮箱收信，请在账号编辑中配置邮箱验证码链接'
+            : '暂不支持自动验证该邮箱收信，请在账号编辑中配置邮箱验证码链接',
+      };
+    }
+    try {
+      const browser = await this.ensureBrowser();
+      const res = await checkGmailAccess({
+        browser,
+        account,
+        log: (m) => this.log(`[${email}] ${m}`),
+        totp: this.totp,
+        smsBaseline: '',
+        userAgent: this.isHeadless ? this.loginUserAgent : '',
+        timeoutMs: Math.max(30000, Math.min(120000, (this.cfg.emailCodeTimeoutSec || 180) * 1000)),
+      });
+      return { ok: Boolean(res.ok), email, message: res.message || 'Gmail 收件箱访问验证完成' };
+    } catch (e) {
+      return { ok: false, email, message: String(e.message || e) };
+    }
   }
 
   waitForEmailCode(email, timeoutMs, reason = '') {

@@ -358,3 +358,62 @@ export async function autoReadMailboxCode({
     await ctx.close().catch(() => {});
   }
 }
+
+export async function checkGmailAccess({
+  browser,
+  account,
+  log = () => {},
+  totp,
+  smsBaseline = '',
+  userAgent = '',
+  timeoutMs = 90000,
+}) {
+  const provider = emailProvider(account.email);
+  if (provider !== 'gmail') {
+    throw new Error(provider === 'icloud' ? '暂不支持自动登录 iCloud 邮箱' : '暂不支持自动登录该邮箱类型');
+  }
+  if (!account.emailPassword && !account.password) throw new Error('未配置邮箱密码');
+  if (!totp || typeof totp.getCode !== 'function') throw new Error('TOTP 服务不可用');
+  const totalMs = Math.max(30000, Number(timeoutMs) || 90000);
+  const deadline = Date.now() + totalMs;
+  const opts = { viewport: { width: 1280, height: 900 }, locale: 'en-US' };
+  if (userAgent) opts.userAgent = userAgent;
+  const ctx = await browser.newContext(opts);
+  await ctx.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+      Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+      Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+    } catch {
+      // ignore
+    }
+  });
+  const page = await ctx.newPage();
+  try {
+    log('打开 Gmail 登录页验证收信…');
+    await page.goto(GOOGLE_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await sleep(2500);
+    await signInGmail(page, ctx, account, { log, totp, smsBaseline, deadline });
+    log('已登录 Gmail，正在确认收件箱可访问…');
+    const inboxDeadline = Date.now() + Math.min(30000, Math.max(10000, deadline - Date.now()));
+    let lastText = '';
+    while (Date.now() < inboxDeadline) {
+      const snap = await pageSnapshot(page);
+      if (/mail\.google\.com$/i.test(snap.hostname || '') || /^https:\/\/mail\.google\.com\//i.test(snap.url || '')) {
+        lastText = snap.text || '';
+        const mainCount = await page.locator('div[role="main"], [role="main"]').count().catch(() => 0);
+        if (mainCount > 0 && /Inbox|Primary|Compose|Search mail|收件箱|写邮件|搜索邮件/i.test(lastText)) {
+          return { ok: true, message: 'Gmail 登录成功，收件箱可正常访问，可以正常收信' };
+        }
+      }
+      await sleep(1000);
+    }
+    return {
+      ok: false,
+      message: '已登录 Gmail，但未能确认收件箱页面可访问' + (lastText ? '（页面未显示收件箱内容）' : ''),
+    };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}

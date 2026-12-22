@@ -54,6 +54,7 @@ const state = {
   runner: null,
   accountBans: new Map(),
   rebinds: new Map(),
+  mailVerifyBusy: false,
   actualPort: cfg.port,
 };
 
@@ -474,6 +475,50 @@ async function handleRequest(req, res) {
         newEmail: result.newEmail || newEmail,
         message: `验证码已发送到 ${newEmail}，请查收并输入`,
       });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/verify-mailbox') {
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请稍后再验证邮箱' });
+        return;
+      }
+      if (state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '正在验证其他账号的邮箱，请稍候' });
+        return;
+      }
+      const body = await readBody(req);
+      const creds = loadAccountsStore(cfg);
+      const acc = creds.accounts.find((a) => a.emailLower === String(body.email || '').toLowerCase());
+      if (!acc) {
+        sendJson(res, 404, { error: '账号配置中找不到该账号' });
+        return;
+      }
+      state.mailVerifyBusy = true;
+      addLog(`[${acc.email}] 开始验证邮箱收信（登录邮箱 / 读取取件接口）…`, 'info');
+      const runner = new LoginRunner(cfg, {
+        log: (text) => addLog(text, 'info'),
+        onStep: () => {},
+        showBrowser: cfg.showBrowser,
+      });
+      try {
+        const result = await runner.verifyMailbox(acc);
+        addLog(
+          `[${acc.email}] 邮箱收信验证${result.ok ? '通过' : '失败'}: ${result.message}`,
+          result.ok ? 'success' : 'warn',
+        );
+        sendJson(res, 200, {
+          ok: Boolean(result.ok),
+          email: acc.email,
+          message: result.message || (result.ok ? '邮箱可以正常收信' : '邮箱验证失败'),
+        });
+      } catch (e) {
+        const message = String(e.message || e);
+        addLog(`[${acc.email}] 邮箱收信验证异常: ${message}`, 'error');
+        sendJson(res, 500, { error: message });
+      } finally {
+        state.mailVerifyBusy = false;
+        await runner.close().catch(() => {});
+      }
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/verify') {
