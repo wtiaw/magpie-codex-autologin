@@ -33,6 +33,7 @@ import {
   markMailboxBound,
 } from './src/mailboxes.mjs';
 import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode } from './src/outlook.mjs';
+import { getImapFingerprint, pollImapCode } from './src/imap.mjs';
 import { getAppVersion, checkForUpdates } from './src/update.mjs';
 
 const cliArgs = process.argv.slice(2);
@@ -633,8 +634,12 @@ async function handleRequest(req, res) {
         addLog(`[${acc.email}] 新邮箱验证通过: ${mailboxCheck.message}`, 'success');
         const newProvider = mailboxProvider(mailbox.email, mailbox);
         let outlookBaseline = '';
+        let imapBaseline = '';
         if (newProvider === 'outlook' && hasOutlookOAuth(mailbox)) {
           outlookBaseline = await getOutlookFingerprint(cfg, mailbox).catch(() => '');
+        }
+        if (newProvider === 'icloud') {
+          imapBaseline = await getImapFingerprint(cfg, mailbox).catch(() => '');
         }
         addLog(`[${acc.email}] 正在向新邮箱 ${newEmail} 发送换绑验证码…`, 'info');
         const result = await beginChangeEmail(cfg, acc.email, newEmail);
@@ -656,6 +661,12 @@ async function handleRequest(req, res) {
           if (newProvider === 'outlook' && hasOutlookOAuth(mailbox)) {
             autoCode = await pollOutlookCode(cfg, mailbox, {
               baseline: outlookBaseline,
+              timeoutMs: 30000,
+              log: (m) => addLog(`[${acc.email}] ${m}`, 'info'),
+            });
+          } else if (newProvider === 'icloud') {
+            autoCode = await pollImapCode(cfg, mailbox, {
+              baseline: imapBaseline,
               timeoutMs: 30000,
               log: (m) => addLog(`[${acc.email}] ${m}`, 'info'),
             });

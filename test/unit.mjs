@@ -37,6 +37,7 @@ import {
   markMailboxBound,
 } from '../src/mailboxes.mjs';
 import { outlookFingerprint, extractOutlookCode, hasOutlookOAuth } from '../src/outlook.mjs';
+import { parseImapMessage, extractImapCode, extractImapText } from '../src/imap.mjs';
 import { getAppVersion, compareVersions, parseVersion } from '../src/update.mjs';
 
 let passed = 0;
@@ -676,6 +677,53 @@ test('从 Outlook 邮件提取验证码与指纹', () => {
   assert.equal(hasOutlookOAuth({ clientId: 'c', refreshToken: 'r' }), true);
   assert.equal(hasOutlookOAuth({ clientId: 'c' }), false);
   assert.notEqual(outlookFingerprint([openaiMsg, otherMsg]), outlookFingerprint([openaiMsg]));
+});
+
+function buildSampleImapMail(code) {
+  const htmlBase64 = Buffer.from(`<html><body><p>Your OpenAI verification code is <b>${code}</b></p></body></html>`).toString(
+    'base64',
+  );
+  return [
+    'From: OpenAI <noreply@tm.openai.com>',
+    'Subject: =?UTF-8?B?WW91ciBPcGVuQUkgY29kZQ==?=',
+    'Date: Tue, 22 Dec 2026 12:00:00 +0000',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/alternative; boundary="b1"',
+    '',
+    '--b1',
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: quoted-printable',
+    '',
+    `Your verification code is ${code}=0A`,
+    '--b1',
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    htmlBase64,
+    '--b1--',
+    '',
+  ].join('\r\n');
+}
+
+test('解析 iCloud IMAP 原始邮件并提取验证码', () => {
+  assert.equal(emailProvider('someone@icloud.com'), 'icloud');
+  const raw = buildSampleImapMail('654321');
+  const msg = parseImapMessage(raw, 101);
+  assert.equal(msg.uid, 101);
+  assert.equal(msg.subject, 'Your OpenAI code');
+  assert.match(msg.from, /OpenAI/);
+  assert.match(extractImapText(raw), /654321/);
+  assert.match(msg.bodyText, /654321/);
+  assert.equal(extractImapCode([msg]), '654321');
+  const html = extractImapText(
+    [
+      'Content-Type: text/html; charset=UTF-8',
+      'Content-Transfer-Encoding: quoted-printable',
+      '',
+      '<p>Use code =3D=3D 112233 to verify</p>',
+    ].join('\r\n'),
+  );
+  assert.match(html, /112233/);
 });
 
 test('编辑账号时留空密码/2FA 保持原值，修改 2FA 后类型更新', () => {

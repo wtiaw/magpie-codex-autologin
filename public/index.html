@@ -117,7 +117,7 @@
         <div class="card-head">
           <div>
             <h2>邮箱库</h2>
-            <p class="card-sub" id="mailboxesSub">用于换绑邮箱与自动读取邮箱验证码（账号----密码----clientid----刷新令牌）</p>
+            <p class="card-sub" id="mailboxesSub">用于换绑邮箱与自动读取验证码（账号----密码----clientid----刷新令牌；iCloud 密码填 App 专用密码）</p>
           </div>
           <div class="head-actions">
             <button id="btnAddMailbox" class="btn btn-primary btn-sm" type="button">
@@ -170,7 +170,7 @@
           </label>
           <label class="field">
             <span>邮箱密码（可选）</span>
-            <input id="accEmailPassword" type="password" placeholder="自动登录 Gmail 读取验证码用；留空默认使用上面的登录密码" autocomplete="new-password" />
+            <input id="accEmailPassword" type="password" placeholder="自动登录 Gmail 读取验证码用；iCloud 请填 Apple ID 的 App 专用密码" autocomplete="new-password" />
           </label>
           <label class="field">
             <span>邮箱验证码链接（可选）</span>
@@ -205,11 +205,11 @@
           </label>
           <label class="field">
             <span>新邮箱密码</span>
-            <input id="rebindEmailPassword" type="password" placeholder="新邮箱登录密码；选择邮箱库时可留空" autocomplete="new-password" />
+            <input id="rebindEmailPassword" type="password" placeholder="新邮箱密码；iCloud 填 Apple ID 的 App 专用密码；选择邮箱库时可留空" autocomplete="new-password" />
           </label>
           <label class="field">
             <span>Client ID（可选）</span>
-            <input id="rebindClientId" type="text" placeholder="Outlook OAuth 客户端 ID；Gmail 可留空" autocomplete="off" spellcheck="false" />
+            <input id="rebindClientId" type="text" placeholder="Outlook OAuth 客户端 ID；Gmail / iCloud 可留空" autocomplete="off" spellcheck="false" />
           </label>
           <label class="field">
             <span>刷新令牌（可选）</span>
@@ -243,9 +243,9 @@
         </div>
         <label class="field">
           <span>粘贴邮箱凭据（一行一个）</span>
-          <textarea id="mailboxPaste" rows="7" placeholder="user@outlook.com----邮箱密码----clientid----刷新令牌&#10;user@gmail.com----邮箱密码" spellcheck="false"></textarea>
+          <textarea id="mailboxPaste" rows="7" placeholder="user@outlook.com----邮箱密码----clientid----刷新令牌&#10;user@gmail.com----邮箱密码&#10;user@icloud.com----Apple App 专用密码" spellcheck="false"></textarea>
         </label>
-        <div class="form-hint">格式：<code>账号----密码----clientid----刷新令牌</code>。前两项必填，后两项可选；支持 <code>----</code>、<code>|</code> 或 Tab 分隔，同一邮箱再次导入会更新已有配置。</div>
+        <div class="form-hint">格式：<code>账号----密码----clientid----刷新令牌</code>。前两项必填，后两项可选；支持 <code>----</code>、<code>|</code> 或 Tab 分隔，同一邮箱再次导入会更新已有配置。iCloud 邮箱通过 IMAP 读取，密码必须填 Apple ID 的 App 专用密码。</div>
         <div id="mailboxPasteError" class="form-error hidden"></div>
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary" id="mailboxModalCancel">取消</button>

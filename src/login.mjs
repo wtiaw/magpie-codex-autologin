@@ -10,6 +10,7 @@ import { fetchEmailCodeText, pollEmailCode, parseEmailCodeResponse } from './ema
 import { autoReadMailboxCode, emailProvider, checkGmailAccess } from './mailbox.mjs';
 import { findMailbox, mailboxProvider } from './mailboxes.mjs';
 import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode, verifyOutlookMailbox } from './outlook.mjs';
+import { getImapFingerprint, pollImapCode, verifyImapMailbox } from './imap.mjs';
 
 const CALLBACK_RE = /^http:\/\/localhost:1455\/auth\/callback/i;
 
@@ -372,9 +373,21 @@ export class LoginRunner {
         return { ok: false, email, message: `邮箱取件接口访问失败: ${e.message || e}` };
       }
     }
-    const mailbox = findMailbox(this.cfg, email);
+    let mailbox = findMailbox(this.cfg, email);
+    if (!mailbox && account.emailPassword && emailProvider(email) === 'icloud') {
+      mailbox = {
+        email: account.email,
+        emailLower: email.toLowerCase(),
+        password: account.emailPassword,
+        clientId: '',
+        refreshToken: '',
+      };
+    }
     const mailboxProv = mailbox ? mailboxProvider(mailbox.email, mailbox) : '';
     if (mailbox && mailboxProv === 'outlook' && hasOutlookOAuth(mailbox)) {
+      return this.verifyMailboxEntry(mailbox);
+    }
+    if (mailbox && mailboxProv === 'icloud') {
       return this.verifyMailboxEntry(mailbox);
     }
     const provider = emailProvider(email);
@@ -384,7 +397,7 @@ export class LoginRunner {
         email,
         message:
           provider === 'icloud'
-            ? '暂不支持自动验证 iCloud 邮箱收信，请在账号编辑中配置邮箱验证码链接'
+            ? 'iCloud 邮箱需要在账号编辑的「邮箱密码」或邮箱库中填写 Apple ID 的 App 专用密码后才能自动验证收信（也可配置邮箱验证码链接）'
             : '暂不支持自动验证该邮箱收信，请在账号编辑中配置邮箱验证码链接',
       };
     }
@@ -451,10 +464,25 @@ export class LoginRunner {
         return { ok: false, email: mailbox.email, message: String(e.message || e) };
       }
     }
+    if (provider === 'icloud') {
+      if (!mailbox.password) {
+        return {
+          ok: false,
+          email: mailbox.email,
+          message: 'iCloud 邮箱密码为空（需填写 Apple ID 的 App 专用密码）',
+        };
+      }
+      const res = await verifyImapMailbox(this.cfg, mailbox);
+      return {
+        ok: Boolean(res.ok),
+        email: mailbox.email,
+        message: res.message || res.error || (res.ok ? 'iCloud 邮箱收信验证通过' : 'iCloud 邮箱验证失败'),
+      };
+    }
     return {
       ok: false,
       email: mailbox.email,
-      message: '暂不支持自动验证该邮箱类型，请使用 Gmail 或配置 Outlook 的 clientid 和刷新令牌',
+      message: '暂不支持自动验证该邮箱类型，请使用 Gmail / iCloud / Outlook 邮箱库凭据',
     };
   }
 
@@ -518,11 +546,24 @@ export class LoginRunner {
     let add = null;
     try {
       const browser = await this.ensureBrowser();
-      const mailboxEntry = findMailbox(this.cfg, email);
+      let mailboxEntry = findMailbox(this.cfg, email);
+      if (!mailboxEntry && account.emailPassword && emailProvider(email) === 'icloud') {
+        mailboxEntry = {
+          email: account.email,
+          emailLower: email.toLowerCase(),
+          password: account.emailPassword,
+          clientId: '',
+          refreshToken: '',
+        };
+      }
       const mailboxProv = mailboxEntry ? mailboxProvider(mailboxEntry.email, mailboxEntry) : '';
       let outlookBaseline = '';
+      let imapBaseline = '';
       if (mailboxEntry && mailboxProv === 'outlook' && hasOutlookOAuth(mailboxEntry)) {
         outlookBaseline = await getOutlookFingerprint(this.cfg, mailboxEntry).catch(() => '');
+      }
+      if (mailboxEntry && mailboxProv === 'icloud') {
+        imapBaseline = await getImapFingerprint(this.cfg, mailboxEntry).catch(() => '');
       }
       this.log(`[${email}] 启动 magpie 登录流程…`);
       this.onStep('requesting-url', '向 magpie 请求登录链接…');
@@ -959,6 +1000,7 @@ export class LoginRunner {
               );
             } else {
               let outlookTried = false;
+              let imapTried = false;
               if (mailboxEntry && mailboxProv === 'outlook' && hasOutlookOAuth(mailboxEntry)) {
                 outlookTried = true;
                 try {
@@ -977,6 +1019,26 @@ export class LoginRunner {
                 } catch (e) {
                   autoError = String(e.message || e);
                   this.log(`[${email}] 通过 Outlook 邮箱自动读取验证码失败: ${autoError}，改为手动输入验证码`, 'warn');
+                }
+              }
+              if (!code && mailboxEntry && mailboxProv === 'icloud') {
+                imapTried = true;
+                try {
+                  this.log(`[${email}] 正在通过邮箱库 iCloud IMAP 自动读取验证码…`, 'info');
+                  this.onStep('email-code', '正在通过 iCloud 邮箱读取验证码…');
+                  code = await pollImapCode(this.cfg, mailboxEntry, {
+                    baseline: imapBaseline,
+                    timeoutMs: emailTimeoutMs,
+                    log: (m) => this.log(`[${email}] ${m}`),
+                  });
+                  imapBaseline = await getImapFingerprint(this.cfg, mailboxEntry).catch(() => imapBaseline);
+                  if (code) {
+                    this.log(`[${email}] 已从 iCloud 邮箱读取到验证码`, 'success');
+                    this.onStep('email-code', '已自动读取邮箱验证码');
+                  }
+                } catch (e) {
+                  autoError = String(e.message || e);
+                  this.log(`[${email}] 通过 iCloud 邮箱自动读取验证码失败: ${autoError}，改为手动输入验证码`, 'warn');
                 }
               }
               if (!code && this.cfg.autoReadEmailCode !== false && !mailboxAutoAttempted) {
@@ -1007,12 +1069,12 @@ export class LoginRunner {
                     autoError = String(e.message || e);
                     this.log(`[${email}] 自动登录 Gmail 获取验证码失败: ${autoError}，改为手动输入验证码`, 'warn');
                   }
-                } else if (!outlookTried && provider) {
+                } else if (!outlookTried && !imapTried && provider) {
                   autoError =
                     mailboxProv === 'outlook'
                       ? 'Outlook 邮箱需要填写 clientid 和刷新令牌才能自动读取验证码'
                       : provider === 'icloud'
-                        ? '暂不支持自动登录 iCloud 邮箱'
+                        ? 'iCloud 邮箱需要在邮箱库或账号邮箱密码中填写 Apple ID 的 App 专用密码才能自动读取验证码'
                         : '暂不支持自动登录该邮箱类型';
                   this.log(`[${email}] ${autoError}，改为手动输入验证码`, 'warn');
                 }

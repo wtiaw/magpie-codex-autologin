@@ -326,7 +326,11 @@ export async function autoReadMailboxCode({
 }) {
   const provider = emailProvider(account.email);
   if (provider !== 'gmail') {
-    throw new Error(provider === 'icloud' ? '暂不支持自动登录 iCloud 邮箱' : '暂不支持自动登录该邮箱类型');
+    throw new Error(
+      provider === 'icloud'
+        ? 'iCloud 邮箱请使用 IMAP（Apple ID 的 App 专用密码）自动读取验证码'
+        : '暂不支持自动登录该邮箱类型',
+    );
   }
   if (!account.emailPassword && !account.password) throw new Error('未配置邮箱密码');
   if (!totp || typeof totp.getCode !== 'function') throw new Error('TOTP 服务不可用');
@@ -370,7 +374,11 @@ export async function checkGmailAccess({
 }) {
   const provider = emailProvider(account.email);
   if (provider !== 'gmail') {
-    throw new Error(provider === 'icloud' ? '暂不支持自动登录 iCloud 邮箱' : '暂不支持自动登录该邮箱类型');
+    throw new Error(
+      provider === 'icloud'
+        ? 'iCloud 邮箱请使用 IMAP（Apple ID 的 App 专用密码）自动读取验证码'
+        : '暂不支持自动登录该邮箱类型',
+    );
   }
   if (!account.emailPassword && !account.password) throw new Error('未配置邮箱密码');
   if (!totp || typeof totp.getCode !== 'function') throw new Error('TOTP 服务不可用');
