@@ -8,6 +8,8 @@ import { TotpService } from './totp.mjs';
 import { fetchSmsText, pollSmsCode } from './sms.mjs';
 import { fetchEmailCodeText, pollEmailCode, parseEmailCodeResponse } from './email.mjs';
 import { autoReadMailboxCode, emailProvider, checkGmailAccess } from './mailbox.mjs';
+import { findMailbox, mailboxProvider } from './mailboxes.mjs';
+import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode, verifyOutlookMailbox } from './outlook.mjs';
 
 const CALLBACK_RE = /^http:\/\/localhost:1455\/auth\/callback/i;
 
@@ -370,8 +372,13 @@ export class LoginRunner {
         return { ok: false, email, message: `邮箱取件接口访问失败: ${e.message || e}` };
       }
     }
+    const mailbox = findMailbox(this.cfg, email);
+    const mailboxProv = mailbox ? mailboxProvider(mailbox.email, mailbox) : '';
+    if (mailbox && mailboxProv === 'outlook' && hasOutlookOAuth(mailbox)) {
+      return this.verifyMailboxEntry(mailbox);
+    }
     const provider = emailProvider(email);
-    if (provider !== 'gmail') {
+    if (provider !== 'gmail' && mailboxProv !== 'gmail') {
       return {
         ok: false,
         email,
@@ -383,9 +390,14 @@ export class LoginRunner {
     }
     try {
       const browser = await this.ensureBrowser();
+      const mailPassword = (mailbox && mailbox.password) || account.emailPassword || '';
+      const mailAccount =
+        mailPassword && mailPassword !== (account.emailPassword || '')
+          ? { ...account, emailPassword: mailPassword }
+          : account;
       const res = await checkGmailAccess({
         browser,
-        account,
+        account: mailAccount,
         log: (m) => this.log(`[${email}] ${m}`),
         totp: this.totp,
         smsBaseline: '',
@@ -396,6 +408,76 @@ export class LoginRunner {
     } catch (e) {
       return { ok: false, email, message: String(e.message || e) };
     }
+  }
+
+  async verifyMailboxEntry(mailbox) {
+    const provider = mailboxProvider(mailbox.email, mailbox);
+    if (provider === 'outlook') {
+      if (!hasOutlookOAuth(mailbox)) {
+        return {
+          ok: false,
+          email: mailbox.email,
+          message: 'Outlook/Hotmail 邮箱需要填写 clientid 和刷新令牌才能自动验证收信',
+        };
+      }
+      const res = await verifyOutlookMailbox(this.cfg, mailbox);
+      return {
+        ok: Boolean(res.ok),
+        email: mailbox.email,
+        message: res.message || res.error || (res.ok ? 'Outlook 邮箱收信验证通过' : 'Outlook 邮箱验证失败'),
+      };
+    }
+    if (provider === 'gmail') {
+      if (!mailbox.password) return { ok: false, email: mailbox.email, message: '邮箱密码为空，无法验证 Gmail' };
+      try {
+        const browser = await this.ensureBrowser();
+        const res = await checkGmailAccess({
+          browser,
+          account: {
+            email: mailbox.email,
+            password: mailbox.password,
+            emailPassword: mailbox.password,
+            totpUrl: '',
+            totpSecret: '',
+          },
+          log: (m) => this.log(`[${mailbox.email}] ${m}`),
+          totp: this.totp,
+          smsBaseline: '',
+          userAgent: this.isHeadless ? this.loginUserAgent : '',
+          timeoutMs: Math.max(30000, Math.min(120000, (this.cfg.emailCodeTimeoutSec || 180) * 1000)),
+        });
+        return { ok: Boolean(res.ok), email: mailbox.email, message: res.message || 'Gmail 收件箱访问验证完成' };
+      } catch (e) {
+        return { ok: false, email: mailbox.email, message: String(e.message || e) };
+      }
+    }
+    return {
+      ok: false,
+      email: mailbox.email,
+      message: '暂不支持自动验证该邮箱类型，请使用 Gmail 或配置 Outlook 的 clientid 和刷新令牌',
+    };
+  }
+
+  async autoReadMailboxEntryCode(mailbox, { timeoutMs = 45000 } = {}) {
+    const provider = mailboxProvider(mailbox.email, mailbox);
+    if (provider !== 'gmail') throw new Error('仅 Gmail 支持自动登录读取验证码');
+    if (!mailbox.password) throw new Error('邮箱密码为空');
+    const browser = await this.ensureBrowser();
+    return await autoReadMailboxCode({
+      browser,
+      account: {
+        email: mailbox.email,
+        password: mailbox.password,
+        emailPassword: mailbox.password,
+        totpUrl: '',
+        totpSecret: '',
+      },
+      log: (m) => this.log(`[${mailbox.email}] ${m}`),
+      totp: this.totp,
+      smsBaseline: '',
+      userAgent: this.isHeadless ? this.loginUserAgent : '',
+      timeoutMs,
+    });
   }
 
   waitForEmailCode(email, timeoutMs, reason = '') {
@@ -436,6 +518,12 @@ export class LoginRunner {
     let add = null;
     try {
       const browser = await this.ensureBrowser();
+      const mailboxEntry = findMailbox(this.cfg, email);
+      const mailboxProv = mailboxEntry ? mailboxProvider(mailboxEntry.email, mailboxEntry) : '';
+      let outlookBaseline = '';
+      if (mailboxEntry && mailboxProv === 'outlook' && hasOutlookOAuth(mailboxEntry)) {
+        outlookBaseline = await getOutlookFingerprint(this.cfg, mailboxEntry).catch(() => '');
+      }
       this.log(`[${email}] 启动 magpie 登录流程…`);
       this.onStep('requesting-url', '向 magpie 请求登录链接…');
       const noopBrowser = resolveNoopBrowser(this.cfg);
@@ -870,16 +958,41 @@ export class LoginRunner {
                 () => emailCodeBaseline,
               );
             } else {
-              if (this.cfg.autoReadEmailCode !== false && !mailboxAutoAttempted) {
+              let outlookTried = false;
+              if (mailboxEntry && mailboxProv === 'outlook' && hasOutlookOAuth(mailboxEntry)) {
+                outlookTried = true;
+                try {
+                  this.log(`[${email}] 正在通过邮箱库 Outlook OAuth 自动读取验证码…`, 'info');
+                  this.onStep('email-code', '正在通过 Outlook 邮箱读取验证码…');
+                  code = await pollOutlookCode(this.cfg, mailboxEntry, {
+                    baseline: outlookBaseline,
+                    timeoutMs: emailTimeoutMs,
+                    log: (m) => this.log(`[${email}] ${m}`),
+                  });
+                  outlookBaseline = await getOutlookFingerprint(this.cfg, mailboxEntry).catch(() => outlookBaseline);
+                  if (code) {
+                    this.log(`[${email}] 已从 Outlook 邮箱读取到验证码`, 'success');
+                    this.onStep('email-code', '已自动读取邮箱验证码');
+                  }
+                } catch (e) {
+                  autoError = String(e.message || e);
+                  this.log(`[${email}] 通过 Outlook 邮箱自动读取验证码失败: ${autoError}，改为手动输入验证码`, 'warn');
+                }
+              }
+              if (!code && this.cfg.autoReadEmailCode !== false && !mailboxAutoAttempted) {
                 mailboxAutoAttempted = true;
                 const provider = emailProvider(account.email);
-                if (provider === 'gmail') {
+                if (provider === 'gmail' || mailboxProv === 'gmail') {
                   try {
                     this.log(`[${email}] 默认自动模式：正在自动登录 Gmail 邮箱获取验证码…`, 'info');
                     this.onStep('email-code', '正在自动登录 Gmail 获取验证码…');
+                    const mailAccount =
+                      mailboxEntry && mailboxEntry.password && mailboxProv === 'gmail'
+                        ? { ...account, emailPassword: mailboxEntry.password }
+                        : account;
                     code = await autoReadMailboxCode({
                       browser,
-                      account,
+                      account: mailAccount,
                       log: (m) => this.log(`[${email}] ${m}`),
                       totp: this.totp,
                       smsBaseline,
@@ -894,8 +1007,13 @@ export class LoginRunner {
                     autoError = String(e.message || e);
                     this.log(`[${email}] 自动登录 Gmail 获取验证码失败: ${autoError}，改为手动输入验证码`, 'warn');
                   }
-                } else if (provider) {
-                  autoError = provider === 'icloud' ? '暂不支持自动登录 iCloud 邮箱' : '暂不支持自动登录该邮箱类型';
+                } else if (!outlookTried && provider) {
+                  autoError =
+                    mailboxProv === 'outlook'
+                      ? 'Outlook 邮箱需要填写 clientid 和刷新令牌才能自动读取验证码'
+                      : provider === 'icloud'
+                        ? '暂不支持自动登录 iCloud 邮箱'
+                        : '暂不支持自动登录该邮箱类型';
                   this.log(`[${email}] ${autoError}，改为手动输入验证码`, 'warn');
                 }
               }

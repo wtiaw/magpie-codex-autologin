@@ -25,6 +25,16 @@ import { parseEmailCodeResponse } from '../src/email.mjs';
 import { emailProvider } from '../src/mailbox.mjs';
 import { isRetryableLoginFailure, isAccountBannedMessage, LoginRunner } from '../src/login.mjs';
 import { makeDeviceId, buildChangeEmailHeaders, findRebindToken } from '../src/rebind.mjs';
+import {
+  parseMailboxesText,
+  importMailboxes,
+  loadMailboxStore,
+  findMailbox,
+  removeMailbox,
+  mergeMailboxCredentials,
+  publicMailbox,
+} from '../src/mailboxes.mjs';
+import { outlookFingerprint, extractOutlookCode, hasOutlookOAuth } from '../src/outlook.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -429,6 +439,10 @@ test('导入 JSON/旧格式文本并按邮箱合并账号', () => {
   assert.equal(res.updated, 0);
   store = loadAccountsStore(importCfg);
   assert.equal(store.accounts.length, 3);
+  res = importAccounts(importCfg, { content: 'no2fa@example.com----pw4' });
+  assert.equal(res.ok, true);
+  assert.equal(res.added, 1);
+  assert.equal(loadAccountsStore(importCfg).accounts.find((a) => a.email === 'no2fa@example.com').totpKind, 'none');
   const bad = importAccounts(importCfg, { content: 'not a valid account' });
   assert.equal(bad.ok, false);
 });
@@ -522,6 +536,88 @@ test('识别账号封禁提示', () => {
   assert.equal(isAccountBannedMessage('OpenAI 登录被拒绝（account_deactivated）: 账号已被封禁或停用'), true);
   assert.equal(isAccountBannedMessage('Your account has been suspended'), true);
   assert.equal(isAccountBannedMessage('提交密码后页面仍停留在密码页'), false);
+});
+
+console.log('邮箱库与 Outlook 收信测试');
+test('解析邮箱库粘贴文本：前两项必填并支持多种分隔符', () => {
+  const parsed = parseMailboxesText(
+    [
+      'a@outlook.com----pass-a----client-a----refresh-a',
+      'b@gmail.com|pass-b',
+      'c@icloud.com\tpass-c\tcid-c',
+      'missing-pass@outlook.com----',
+      'bad@example.com',
+      '# comment',
+    ].join('\n'),
+  );
+  assert.equal(parsed.mailboxes.length, 3);
+  assert.equal(parsed.mailboxes[0].email, 'a@outlook.com');
+  assert.equal(parsed.mailboxes[0].password, 'pass-a');
+  assert.equal(parsed.mailboxes[0].clientId, 'client-a');
+  assert.equal(parsed.mailboxes[0].refreshToken, 'refresh-a');
+  assert.equal(parsed.mailboxes[1].password, 'pass-b');
+  assert.equal(parsed.mailboxes[1].clientId, '');
+  assert.equal(parsed.mailboxes[2].clientId, 'cid-c');
+  assert.equal(parsed.mailboxes[2].refreshToken, '');
+  assert.equal(parsed.errors.length, 2);
+});
+
+test('邮箱库导入、更新保留 OAuth 字段、合并凭据与移除', () => {
+  const mailCfg = { mailboxesPath: path.join(tmpDir, 'mailboxes.json') };
+  let res = importMailboxes(mailCfg, {
+    content: 'a@outlook.com----pw1----cid1----rt1\nb@gmail.com----pw2',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.added, 2);
+  assert.equal(loadMailboxStore(mailCfg).mailboxes.length, 2);
+  res = importMailboxes(mailCfg, { content: 'a@outlook.com----pw1-new' });
+  assert.equal(res.ok, true);
+  assert.equal(res.updated, 1);
+  const a = loadMailboxStore(mailCfg).mailboxes.find((m) => m.email === 'a@outlook.com');
+  assert.equal(a.password, 'pw1-new');
+  assert.equal(a.clientId, 'cid1');
+  assert.equal(a.refreshToken, 'rt1');
+  const merged = mergeMailboxCredentials(mailCfg, 'a@outlook.com', {});
+  assert.equal(merged.password, 'pw1-new');
+  assert.equal(merged.clientId, 'cid1');
+  assert.equal(merged.refreshToken, 'rt1');
+  const pub = publicMailbox(a);
+  assert.equal(pub.provider, 'outlook');
+  assert.equal(pub.canOAuth, true);
+  const manual = mergeMailboxCredentials(mailCfg, 'c@outlook.com', {
+    password: 'pw3',
+    clientId: 'cid3',
+    refreshToken: 'rt3',
+  });
+  assert.equal(manual.emailLower, 'c@outlook.com');
+  assert.equal(manual.refreshToken, 'rt3');
+  assert.equal(removeMailbox(mailCfg, 'b@gmail.com').ok, true);
+  assert.equal(loadMailboxStore(mailCfg).mailboxes.length, 1);
+  assert.equal(findMailbox(mailCfg, 'a@outlook.com').email, 'a@outlook.com');
+  assert.equal(importMailboxes(mailCfg, { content: 'badline' }).ok, false);
+});
+
+test('从 Outlook 邮件提取验证码与指纹', () => {
+  const openaiMsg = {
+    id: 'm1',
+    subject: 'Your OpenAI verification code',
+    preview: '',
+    body: '<p>Code: <b>123456</b></p>',
+    receivedAt: '2026-12-22T10:00:00Z',
+    from: 'OpenAI noreply@tm.openai.com',
+  };
+  const otherMsg = {
+    id: 'm2',
+    subject: 'Welcome',
+    preview: 'Hello',
+    body: 'Some other mail 999999',
+    receivedAt: '2026-12-22T09:00:00Z',
+    from: 'someone@example.com',
+  };
+  assert.equal(extractOutlookCode([otherMsg, openaiMsg]), '123456');
+  assert.equal(hasOutlookOAuth({ clientId: 'c', refreshToken: 'r' }), true);
+  assert.equal(hasOutlookOAuth({ clientId: 'c' }), false);
+  assert.notEqual(outlookFingerprint([openaiMsg, otherMsg]), outlookFingerprint([openaiMsg]));
 });
 
 test('编辑账号时留空密码/2FA 保持原值，修改 2FA 后类型更新', () => {

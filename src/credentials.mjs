@@ -454,7 +454,6 @@ function normalizeImportedRecord(item, index) {
   } else if (totpSecret && !isBase32Secret(totpSecret)) {
     throw new Error(`第 ${index + 1} 个账号 2FA 密钥格式不合法`);
   }
-  if (!totpUrl && !totpSecret) throw new Error(`第 ${index + 1} 个账号缺少 2FA`);
   if (totpUrl) {
     try {
       const u = new URL(totpUrl);
@@ -526,10 +525,6 @@ export function parseAccountsImport(text) {
   const accounts = [];
   const errors = [...legacy.errors];
   for (const a of legacy.accounts) {
-    if (!a.totpUrl && !a.totpSecret) {
-      errors.push(`第 ${a.lineNumber} 行账号缺少 2FA: ${a.email}`);
-      continue;
-    }
     accounts.push({
       email: a.email,
       emailLower: a.emailLower,

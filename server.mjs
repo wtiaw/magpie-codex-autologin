@@ -22,6 +22,16 @@ import {
 } from './src/magpie.mjs';
 import { LoginRunner, isAccountBannedMessage } from './src/login.mjs';
 import { beginChangeEmail, verifyChangeEmail, updateMagpieLoginEmail } from './src/rebind.mjs';
+import {
+  publicMailboxes,
+  importMailboxes,
+  removeMailbox,
+  findMailbox,
+  upsertMailbox,
+  mergeMailboxCredentials,
+  mailboxProvider,
+} from './src/mailboxes.mjs';
+import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode } from './src/outlook.mjs';
 
 const cliArgs = process.argv.slice(2);
 const noOpen = cliArgs.includes('--no-open') || process.env.NO_OPEN === '1';
@@ -55,6 +65,7 @@ const state = {
   accountBans: new Map(),
   rebinds: new Map(),
   mailVerifyBusy: false,
+  rebindBusy: false,
   actualPort: cfg.port,
 };
 
@@ -142,6 +153,7 @@ function collectState() {
       total: credentials.accounts.length,
     },
     accounts,
+    mailboxes: publicMailboxes(cfg),
     extraCodexAccounts,
     magpie: state.runtime || { running: false, url: '', version: '' },
     job: {
@@ -294,6 +306,42 @@ async function startSingleJob(email) {
   return { started: true, emails: [acc.email] };
 }
 
+async function completeRebind(pendingRebind, code) {
+  const oldKey = pendingRebind.oldEmail.toLowerCase();
+  const verified = await verifyChangeEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail, code);
+  if (!verified.ok) {
+    return { ok: false, error: verified.error || '确认换绑失败' };
+  }
+  state.rebinds.delete(oldKey);
+  const renamed = renameAccountEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
+  const magpieUpdated = updateMagpieLoginEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
+  state.refreshFailed.delete(oldKey);
+  state.accountBans.delete(oldKey);
+  const newKey = pendingRebind.newEmail.toLowerCase();
+  state.accountBans.delete(newKey);
+  state.rebinds.delete(newKey);
+  let message = `邮箱已换绑为 ${pendingRebind.newEmail}`;
+  if (!renamed.ok) {
+    message += `；更新本地账号配置失败: ${renamed.error}`;
+    addLog(`[${pendingRebind.oldEmail}] 换绑成功但更新本地账号配置失败: ${renamed.error}`, 'warn');
+  }
+  if (!magpieUpdated) {
+    message += '；请在 Magpie 中重新登录新邮箱';
+  }
+  addLog(
+    `[${pendingRebind.oldEmail}] 换绑邮箱成功: ${pendingRebind.newEmail}${magpieUpdated ? '（Magpie 账号已同步）' : '（请重新登录 Magpie）'}`,
+    'success',
+  );
+  return {
+    ok: true,
+    oldEmail: pendingRebind.oldEmail,
+    email: pendingRebind.newEmail,
+    magpieUpdated,
+    localUpdated: renamed.ok,
+    message,
+  };
+}
+
 function readBody(req) {
   return new Promise((resolve) => {
     let raw = '';
@@ -426,9 +474,83 @@ async function handleRequest(req, res) {
       sendJson(res, 200, { ok: true, action: result.action, state: collectState() });
       return;
     }
-    if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/begin') {
+    if (req.method === 'POST' && url.pathname === '/api/mailboxes/import') {
       if (state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再换绑邮箱' });
+        sendJson(res, 409, { error: '登录任务进行中，请先等待完成后再导入邮箱库' });
+        return;
+      }
+      const body = await readBody(req);
+      const result = importMailboxes(cfg, { content: body.content });
+      if (!result.ok) {
+        sendJson(res, 400, { error: result.error || '导入邮箱失败', errors: result.errors || [] });
+        return;
+      }
+      addLog(`已导入邮箱库: 新增 ${result.added} 个，更新 ${result.updated} 个，当前共 ${result.total} 个`, 'success');
+      for (const err of result.errors || []) addLog(`邮箱库导入提示: ${err}`, 'warn');
+      sendJson(res, 200, { ok: true, ...result, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/mailboxes/verify') {
+      if (state.job.running || state.rebindBusy) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再验证邮箱' });
+        return;
+      }
+      if (state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '正在验证其他邮箱，请稍候' });
+        return;
+      }
+      const body = await readBody(req);
+      const mailbox = findMailbox(cfg, body.email);
+      if (!mailbox) {
+        sendJson(res, 404, { error: '邮箱库中找不到该邮箱' });
+        return;
+      }
+      state.mailVerifyBusy = true;
+      addLog(`[${mailbox.email}] 开始验证邮箱库邮箱收信…`, 'info');
+      const runner = new LoginRunner(cfg, {
+        log: (text) => addLog(text, 'info'),
+        onStep: () => {},
+        showBrowser: cfg.showBrowser,
+      });
+      try {
+        const result = await runner.verifyMailboxEntry(mailbox);
+        addLog(
+          `[${mailbox.email}] 邮箱收信验证${result.ok ? '通过' : '失败'}: ${result.message}`,
+          result.ok ? 'success' : 'warn',
+        );
+        sendJson(res, 200, {
+          ok: Boolean(result.ok),
+          email: mailbox.email,
+          message: result.message || (result.ok ? '邮箱可以正常收信' : '邮箱验证失败'),
+        });
+      } catch (e) {
+        const message = String(e.message || e);
+        addLog(`[${mailbox.email}] 邮箱收信验证异常: ${message}`, 'error');
+        sendJson(res, 500, { error: message });
+      } finally {
+        state.mailVerifyBusy = false;
+        await runner.close().catch(() => {});
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/mailboxes/delete') {
+      if (state.job.running) {
+        sendJson(res, 409, { error: '登录任务进行中，请先等待完成后再修改邮箱库' });
+        return;
+      }
+      const body = await readBody(req);
+      const result = removeMailbox(cfg, body.email);
+      if (!result.ok) {
+        sendJson(res, 400, { error: result.error || '移除失败' });
+        return;
+      }
+      addLog(`已从邮箱库移除: ${result.email}`, 'info');
+      sendJson(res, 200, { ok: true, email: result.email, state: collectState() });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/begin') {
+      if (state.job.running || state.rebindBusy || state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请先等待完成后再换绑邮箱' });
         return;
       }
       const body = await readBody(req);
@@ -456,29 +578,95 @@ async function handleRequest(req, res) {
         sendJson(res, 409, { error: '新邮箱已存在于账号配置中' });
         return;
       }
-      addLog(`[${acc.email}] 正在向新邮箱 ${newEmail} 发送换绑验证码…`, 'info');
-      const result = await beginChangeEmail(cfg, acc.email, newEmail);
-      if (!result.ok) {
-        addLog(`[${acc.email}] 换绑邮箱失败: ${result.error}`, 'error');
-        sendJson(res, 400, { error: result.error || '发送换绑验证码失败' });
+      const mailbox = mergeMailboxCredentials(cfg, newEmail, {
+        password: body.emailPassword,
+        clientId: body.clientId,
+        refreshToken: body.refreshToken,
+      });
+      if (!mailbox.password) {
+        sendJson(res, 400, { error: '请填写新邮箱密码（或在邮箱库中保存该邮箱后再选择）' });
         return;
       }
-      state.rebinds.set(acc.emailLower, {
-        oldEmail: acc.email,
-        newEmail: result.newEmail || newEmail,
-        startedAt: Date.now(),
+      state.rebindBusy = true;
+      const runner = new LoginRunner(cfg, {
+        log: (text) => addLog(text, 'info'),
+        onStep: () => {},
+        showBrowser: cfg.showBrowser,
       });
-      addLog(`[${acc.email}] 已向新邮箱 ${newEmail} 发送换绑验证码，请查收并输入`, 'info');
-      sendJson(res, 200, {
-        ok: true,
-        email: acc.email,
-        newEmail: result.newEmail || newEmail,
-        message: `验证码已发送到 ${newEmail}，请查收并输入`,
-      });
+      try {
+        addLog(`[${acc.email}] 换绑前先验证新邮箱 ${newEmail} 是否能正常收信…`, 'info');
+        const mailboxCheck = await runner.verifyMailboxEntry(mailbox);
+        if (!mailboxCheck.ok) {
+          addLog(`[${acc.email}] 新邮箱验证失败: ${mailboxCheck.message}`, 'error');
+          sendJson(res, 400, { error: `新邮箱验证失败: ${mailboxCheck.message || '无法收信'}` });
+          return;
+        }
+        const saved = upsertMailbox(cfg, mailbox);
+        if (saved.ok) addLog(`[${acc.email}] 新邮箱已验证并保存到邮箱库: ${newEmail}`, 'info');
+        addLog(`[${acc.email}] 新邮箱验证通过: ${mailboxCheck.message}`, 'success');
+        const newProvider = mailboxProvider(mailbox.email, mailbox);
+        let outlookBaseline = '';
+        if (newProvider === 'outlook' && hasOutlookOAuth(mailbox)) {
+          outlookBaseline = await getOutlookFingerprint(cfg, mailbox).catch(() => '');
+        }
+        addLog(`[${acc.email}] 正在向新邮箱 ${newEmail} 发送换绑验证码…`, 'info');
+        const result = await beginChangeEmail(cfg, acc.email, newEmail);
+        if (!result.ok) {
+          addLog(`[${acc.email}] 换绑邮箱失败: ${result.error}`, 'error');
+          sendJson(res, 400, { error: result.error || '发送换绑验证码失败' });
+          return;
+        }
+        const pendingRebind = {
+          oldEmail: acc.email,
+          newEmail: result.newEmail || newEmail,
+          mailbox,
+          startedAt: Date.now(),
+        };
+        state.rebinds.set(acc.emailLower, pendingRebind);
+        addLog(`[${acc.email}] 已向新邮箱 ${newEmail} 发送换绑验证码，正在尝试自动读取…`, 'info');
+        let autoCode = '';
+        try {
+          if (newProvider === 'outlook' && hasOutlookOAuth(mailbox)) {
+            autoCode = await pollOutlookCode(cfg, mailbox, {
+              baseline: outlookBaseline,
+              timeoutMs: 30000,
+              log: (m) => addLog(`[${acc.email}] ${m}`, 'info'),
+            });
+          } else if (newProvider === 'gmail') {
+            autoCode = await runner.autoReadMailboxEntryCode(mailbox, { timeoutMs: 40000 });
+          }
+        } catch (e) {
+          addLog(`[${acc.email}] 自动读取新邮箱验证码失败: ${e.message || e}，改为手动输入`, 'warn');
+        }
+        if (autoCode) {
+          addLog(`[${acc.email}] 已自动读取新邮箱验证码，正在确认换绑…`, 'info');
+          const done = await completeRebind(pendingRebind, autoCode);
+          if (done.ok) {
+            sendJson(res, 200, { ok: true, completed: true, needsCode: false, ...done, state: collectState() });
+            return;
+          }
+          addLog(`[${acc.email}] 自动读取的验证码确认失败: ${done.error}，请手动输入验证码`, 'warn');
+        }
+        sendJson(res, 200, {
+          ok: true,
+          completed: false,
+          needsCode: true,
+          email: acc.email,
+          newEmail: pendingRebind.newEmail,
+          message: `新邮箱验证通过，换绑验证码已发送到 ${newEmail}，请查收并输入验证码`,
+        });
+      } catch (e) {
+        const message = String(e.message || e);
+        addLog(`[${acc.email}] 换绑邮箱异常: ${message}`, 'error');
+        sendJson(res, 400, { error: message });
+      } finally {
+        state.rebindBusy = false;
+        await runner.close().catch(() => {});
+      }
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/verify-mailbox') {
-      if (state.job.running) {
+      if (state.job.running || state.rebindBusy) {
         sendJson(res, 409, { error: '登录任务进行中，请稍后再验证邮箱' });
         return;
       }
@@ -522,15 +710,15 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/verify') {
-      if (state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再换绑邮箱' });
+      if (state.job.running || state.rebindBusy || state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再确认换绑' });
         return;
       }
       const body = await readBody(req);
       const oldKey = String(body.email || '').trim().toLowerCase();
       const pendingRebind = state.rebinds.get(oldKey);
       if (!pendingRebind) {
-        sendJson(res, 400, { error: '请先点击“发送验证码”获取新邮箱验证码' });
+        sendJson(res, 400, { error: '请先点击“验证邮箱并发送验证码”获取新邮箱验证码' });
         return;
       }
       const newEmail = String(body.newEmail || pendingRebind.newEmail).trim();
@@ -544,41 +732,13 @@ async function handleRequest(req, res) {
         return;
       }
       addLog(`[${pendingRebind.oldEmail}] 正在确认换绑新邮箱 ${pendingRebind.newEmail}…`, 'info');
-      const verified = await verifyChangeEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail, code);
-      if (!verified.ok) {
-        addLog(`[${pendingRebind.oldEmail}] 换绑邮箱失败: ${verified.error}`, 'error');
-        sendJson(res, 400, { error: verified.error || '确认换绑失败' });
+      const done = await completeRebind(pendingRebind, code);
+      if (!done.ok) {
+        addLog(`[${pendingRebind.oldEmail}] 换绑邮箱失败: ${done.error}`, 'error');
+        sendJson(res, 400, { error: done.error || '确认换绑失败' });
         return;
       }
-      state.rebinds.delete(oldKey);
-      const renamed = renameAccountEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
-      const magpieUpdated = updateMagpieLoginEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
-      state.refreshFailed.delete(oldKey);
-      state.accountBans.delete(oldKey);
-      const newKey = pendingRebind.newEmail.toLowerCase();
-      state.accountBans.delete(newKey);
-      state.rebinds.delete(newKey);
-      let message = `邮箱已换绑为 ${pendingRebind.newEmail}`;
-      if (!renamed.ok) {
-        message += `；更新本地账号配置失败: ${renamed.error}`;
-        addLog(`[${pendingRebind.oldEmail}] 换绑成功但更新本地账号配置失败: ${renamed.error}`, 'warn');
-      }
-      if (!magpieUpdated) {
-        message += '；请在 Magpie 中重新登录新邮箱';
-      }
-      addLog(
-        `[${pendingRebind.oldEmail}] 换绑邮箱成功: ${pendingRebind.newEmail}${magpieUpdated ? '（Magpie 账号已同步）' : '（请重新登录 Magpie）'}`,
-        'success',
-      );
-      sendJson(res, 200, {
-        ok: true,
-        oldEmail: pendingRebind.oldEmail,
-        email: pendingRebind.newEmail,
-        magpieUpdated,
-        localUpdated: renamed.ok,
-        message,
-        state: collectState(),
-      });
+      sendJson(res, 200, { ok: true, completed: true, ...done, state: collectState() });
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/accounts/export') {

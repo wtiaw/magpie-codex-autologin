@@ -8,6 +8,7 @@
   let pendingDeleteEmail = '';
   let rebindContext = { email: '', newEmail: '' };
   const mailChecks = new Set();
+  const mailboxChecks = new Set();
 
   function escapeHtml(v) {
     return String(v == null ? '' : v)
@@ -165,6 +166,55 @@
       </div>`;
   }
 
+  function renderMailboxes(busy) {
+    const list = (data && data.mailboxes) || [];
+    const sub = $('mailboxesSub');
+    if (sub) {
+      sub.textContent = list.length
+        ? `${list.length} 个邮箱 · 用于换绑邮箱与自动读取验证码（账号----密码----clientid----刷新令牌）`
+        : '暂无邮箱，点击右上角粘贴添加（账号----密码----clientid----刷新令牌）';
+    }
+    const el = $('mailboxes');
+    if (!el) return;
+    if (!list.length) {
+      el.innerHTML = '<div class="empty">还没有邮箱，点击右上角「粘贴添加邮箱」。</div>';
+      return;
+    }
+    el.innerHTML = list
+      .map((m) => {
+        const providerLabel =
+          m.provider === 'gmail'
+            ? 'Gmail'
+            : m.provider === 'outlook'
+              ? m.canOAuth
+                ? 'Outlook OAuth'
+                : 'Outlook'
+              : m.provider === 'icloud'
+                ? 'iCloud'
+                : '其他';
+        const badges = [
+          `<span class="badge badge-line">${escapeHtml(providerLabel)}</span>`,
+          m.hasPassword ? '<span class="badge badge-blue">密码</span>' : '',
+          m.canOAuth ? '<span class="badge badge-blue">OAuth</span>' : '',
+        ]
+          .filter(Boolean)
+          .join('');
+        const checking = mailboxChecks.has(m.email);
+        return `
+          <div class="mailbox" data-mailbox="${escapeHtml(m.email)}">
+            <div class="mailbox-main">
+              <div class="mailbox-email">${escapeHtml(m.email)}</div>
+              <div class="mailbox-meta">${badges}</div>
+            </div>
+            <div class="mailbox-actions">
+              <button type="button" class="btn btn-sm" data-mailbox-verify="${escapeHtml(m.email)}" ${busy || checking ? 'disabled' : ''}>${checking ? '验证中…' : '验证收信'}</button>
+              <button type="button" class="btn btn-sm btn-remove" data-mailbox-delete="${escapeHtml(m.email)}" ${busy ? 'disabled' : ''}>移除</button>
+            </div>
+          </div>`;
+      })
+      .join('');
+  }
+
   function renderJob(job) {
     const banner = $('jobBanner');
     if (!job || !job.startedAt) {
@@ -291,14 +341,16 @@
       accountsEl.innerHTML = accounts.map((a) => renderAccount(a, job)).join('');
     }
 
-    renderJob(job);
-    renderLogs(data.logs || []);
-
     const busy = Boolean(job.running) || Boolean(job.starting);
+    renderJob(job);
+    renderMailboxes(busy);
+    renderLogs(data.logs || []);
     $('btnRefresh').disabled = busy;
     $('btnLoginExpired').disabled = busy;
     $('btnCancel').disabled = !job.running;
     $('btnAddAccount').disabled = busy;
+    $('btnPasteAccounts').disabled = busy;
+    $('btnAddMailbox').disabled = busy;
     $('btnImportAccounts').disabled = busy;
     $('btnExportAccounts').disabled = busy;
 
@@ -598,12 +650,51 @@
     el.classList.toggle('hidden', !message);
   }
 
+  function populateRebindMailboxSelect() {
+    const sel = $('rebindMailboxSelect');
+    if (!sel) return;
+    const list = (data && data.mailboxes) || [];
+    sel.innerHTML =
+      '<option value="">手动填写 / 不选择邮箱库</option>' +
+      list
+        .map((m) => {
+          const tag = m.provider === 'gmail' ? 'Gmail' : m.provider === 'outlook' ? (m.canOAuth ? 'Outlook OAuth' : 'Outlook') : m.provider === 'icloud' ? 'iCloud' : '其他';
+          return `<option value="${escapeHtml(m.email)}">${escapeHtml(m.email)}（${escapeHtml(tag)}）</option>`;
+        })
+        .join('');
+  }
+
+  function fillRebindFromMailbox() {
+    const sel = $('rebindMailboxSelect');
+    const email = sel ? sel.value : '';
+    const m = (data && data.mailboxes || []).find((x) => x.email.toLowerCase() === email.toLowerCase());
+    if (email) $('rebindNewEmail').value = email;
+    $('rebindEmailPassword').value = '';
+    $('rebindClientId').value = '';
+    $('rebindRefreshToken').value = '';
+    if (m) {
+      $('rebindEmailPassword').placeholder = m.hasPassword ? '留空使用邮箱库中保存的密码' : '新邮箱登录密码';
+      $('rebindClientId').placeholder = m.hasClientId ? '留空使用邮箱库中保存的 Client ID' : 'Outlook OAuth 客户端 ID；Gmail 可留空';
+      $('rebindRefreshToken').placeholder = m.hasRefreshToken ? '留空使用邮箱库中保存的刷新令牌' : 'Outlook OAuth 刷新令牌；填了可自动读取验证码';
+    } else {
+      $('rebindEmailPassword').placeholder = '新邮箱登录密码';
+      $('rebindClientId').placeholder = 'Outlook OAuth 客户端 ID；Gmail 可留空';
+      $('rebindRefreshToken').placeholder = 'Outlook OAuth 刷新令牌；填了可自动读取验证码';
+    }
+  }
+
   function openRebindModal(acc) {
     rebindContext = { email: acc.email, newEmail: '' };
     $('rebindOldEmail').textContent = acc.email;
     $('rebindNewEmail').value = '';
+    $('rebindEmailPassword').value = '';
+    $('rebindClientId').value = '';
+    $('rebindRefreshToken').value = '';
     $('rebindNewEmailShow').textContent = '';
     $('rebindCode').value = '';
+    populateRebindMailboxSelect();
+    if ($('rebindMailboxSelect')) $('rebindMailboxSelect').value = '';
+    fillRebindFromMailbox();
     $('rebindStep1').classList.remove('hidden');
     $('rebindStep2').classList.add('hidden');
     $('rebindSend').disabled = false;
@@ -628,21 +719,46 @@
       $('rebindNewEmail').focus();
       return;
     }
+    const emailPassword = $('rebindEmailPassword').value;
+    const clientId = $('rebindClientId').value.trim();
+    const refreshToken = $('rebindRefreshToken').value.trim();
+    const lib = (data && data.mailboxes || []).find((m) => m.email.toLowerCase() === newEmail.toLowerCase());
+    if (!emailPassword && !(lib && lib.hasPassword)) {
+      showRebindError('请填写新邮箱密码（或先从邮箱库选择已保存密码的邮箱）');
+      $('rebindEmailPassword').focus();
+      return;
+    }
     showRebindError('');
     const oldText = btn.textContent;
     btn.disabled = true;
-    btn.textContent = '发送中…';
+    btn.textContent = '验证邮箱并发送中…';
+    toast('正在验证新邮箱能否正常收信，请稍候…', '', 6000);
     try {
-      const res = await api('/api/accounts/rebind/begin', 'POST', { email: rebindContext.email, newEmail });
+      const res = await api('/api/accounts/rebind/begin', 'POST', {
+        email: rebindContext.email,
+        newEmail,
+        emailPassword,
+        clientId,
+        refreshToken,
+      });
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      if (res.completed) {
+        closeRebindModal();
+        toast(res.message || `邮箱已换绑为 ${res.email}`, 'ok', 8000);
+        return;
+      }
       rebindContext.newEmail = res.newEmail || newEmail;
       $('rebindNewEmailShow').textContent = rebindContext.newEmail;
       $('rebindStep1').classList.add('hidden');
       $('rebindStep2').classList.remove('hidden');
       $('rebindCode').value = '';
       setTimeout(() => $('rebindCode').focus(), 30);
-      toast(res.message || '验证码已发送到新邮箱', 'ok');
+      toast(res.message || '新邮箱验证通过，验证码已发送', 'ok', 6000);
     } catch (e) {
-      showRebindError(e.message || '发送验证码失败');
+      showRebindError(e.message || '换绑邮箱失败');
     } finally {
       btn.disabled = false;
       btn.textContent = oldText;
@@ -705,6 +821,125 @@
     }
   }
 
+  async function verifyLibraryMailbox(email) {
+    if (mailboxChecks.has(email)) return;
+    mailboxChecks.add(email);
+    render();
+    toast(`正在验证邮箱 ${email} 收信，请稍候…`, '', 6000);
+    try {
+      const res = await api('/api/mailboxes/verify', 'POST', { email });
+      toast(res.message || (res.ok ? '邮箱可以正常收信' : '邮箱验证失败'), res.ok ? 'ok' : 'bad', 8000);
+    } catch (e) {
+      toast(e.message || '邮箱验证失败', 'bad', 8000);
+    } finally {
+      mailboxChecks.delete(email);
+      render();
+    }
+  }
+
+  async function deleteLibraryMailbox(email) {
+    try {
+      const res = await api('/api/mailboxes/delete', 'POST', { email });
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      toast(`已从邮箱库移除 ${email}`, 'ok');
+    } catch (e) {
+      toast(e.message || '移除邮箱失败', 'bad');
+    }
+  }
+
+  function openMailboxModal() {
+    $('mailboxPaste').value = '';
+    $('mailboxPasteError').classList.add('hidden');
+    $('mailboxPasteError').textContent = '';
+    $('mailboxPasteSubmit').disabled = false;
+    $('mailboxPasteSubmit').textContent = '解析并添加';
+    $('mailboxModal').classList.remove('hidden');
+    setTimeout(() => $('mailboxPaste').focus(), 30);
+  }
+
+  function closeMailboxModal() {
+    $('mailboxModal').classList.add('hidden');
+  }
+
+  async function submitMailboxPaste() {
+    const content = $('mailboxPaste').value;
+    const errEl = $('mailboxPasteError');
+    errEl.classList.add('hidden');
+    if (!content.trim()) {
+      errEl.textContent = '请粘贴邮箱凭据';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    const btn = $('mailboxPasteSubmit');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '解析中…';
+    try {
+      const res = await api('/api/mailboxes/import', 'POST', { content });
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      closeMailboxModal();
+      const warn = res.errors && res.errors.length ? `，忽略 ${res.errors.length} 行（详见日志）` : '';
+      toast(`邮箱库已更新：新增 ${res.added} 个，更新 ${res.updated} 个${warn}`, 'ok', 6000);
+    } catch (e) {
+      errEl.textContent = e.message || '导入邮箱库失败';
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
+  function openAccountPasteModal() {
+    $('accountPaste').value = '';
+    $('accountPasteError').classList.add('hidden');
+    $('accountPasteError').textContent = '';
+    $('accountPasteSubmit').disabled = false;
+    $('accountPasteSubmit').textContent = '解析并导入';
+    $('accountPasteModal').classList.remove('hidden');
+    setTimeout(() => $('accountPaste').focus(), 30);
+  }
+
+  function closeAccountPasteModal() {
+    $('accountPasteModal').classList.add('hidden');
+  }
+
+  async function submitAccountPaste() {
+    const content = $('accountPaste').value;
+    const errEl = $('accountPasteError');
+    errEl.classList.add('hidden');
+    if (!content.trim()) {
+      errEl.textContent = '请粘贴 GPT 账号凭据';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    const btn = $('accountPasteSubmit');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '解析中…';
+    try {
+      const res = await api('/api/accounts/import', 'POST', { content });
+      if (res.state) {
+        data = res.state;
+        render();
+      }
+      closeAccountPasteModal();
+      const warn = res.errors && res.errors.length ? `，忽略 ${res.errors.length} 条无效记录（详见日志）` : '';
+      toast(`已导入账号：新增 ${res.added} 个，更新 ${res.updated} 个${warn}`, 'ok', 6000);
+    } catch (e) {
+      errEl.textContent = e.message || '导入账号失败';
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
   async function confirmDeleteAccount() {
     const email = pendingDeleteEmail;
     if (!email) return;
@@ -744,6 +979,40 @@
       if (!$('btnImportAccounts').disabled) $('importFile').click();
     });
     $('importFile').addEventListener('change', handleImportFile);
+    $('btnPasteAccounts').addEventListener('click', () => {
+      if (!$('btnPasteAccounts').disabled) openAccountPasteModal();
+    });
+    $('btnAddMailbox').addEventListener('click', () => {
+      if (!$('btnAddMailbox').disabled) openMailboxModal();
+    });
+    $('mailboxes').addEventListener('click', (ev) => {
+      const verifyBtn = ev.target.closest('[data-mailbox-verify]');
+      if (verifyBtn) {
+        if (verifyBtn.disabled) return;
+        verifyLibraryMailbox(verifyBtn.getAttribute('data-mailbox-verify'));
+        return;
+      }
+      const delBtn = ev.target.closest('[data-mailbox-delete]');
+      if (delBtn) {
+        if (delBtn.disabled) return;
+        deleteLibraryMailbox(delBtn.getAttribute('data-mailbox-delete'));
+      }
+    });
+
+    $('mailboxModalClose').addEventListener('click', closeMailboxModal);
+    $('mailboxModalCancel').addEventListener('click', closeMailboxModal);
+    $('mailboxModal').addEventListener('click', (ev) => {
+      if (ev.target === $('mailboxModal')) closeMailboxModal();
+    });
+    $('mailboxPasteSubmit').addEventListener('click', submitMailboxPaste);
+
+    $('accountPasteClose').addEventListener('click', closeAccountPasteModal);
+    $('accountPasteCancel').addEventListener('click', closeAccountPasteModal);
+    $('accountPasteModal').addEventListener('click', (ev) => {
+      if (ev.target === $('accountPasteModal')) closeAccountPasteModal();
+    });
+    $('accountPasteSubmit').addEventListener('click', submitAccountPaste);
+    $('accountPasteForm')?.addEventListener('submit', (ev) => ev.preventDefault());
 
     $('accounts').addEventListener('click', (ev) => {
       if (ev.target.closest('[data-login]')) {
@@ -792,6 +1061,7 @@
     });
 
     $('rebindSend').addEventListener('click', sendRebindCode);
+    $('rebindMailboxSelect').addEventListener('change', fillRebindFromMailbox);
     $('rebindVerify').addEventListener('click', verifyRebind);
     $('rebindBack').addEventListener('click', () => {
       $('rebindStep2').classList.add('hidden');
@@ -830,6 +1100,8 @@
       if (!$('confirmModal').classList.contains('hidden')) closeConfirmModal();
       else if (!$('accountModal').classList.contains('hidden')) closeAccountModal();
       else if (!$('rebindModal').classList.contains('hidden')) closeRebindModal();
+      else if (!$('mailboxModal').classList.contains('hidden')) closeMailboxModal();
+      else if (!$('accountPasteModal').classList.contains('hidden')) closeAccountPasteModal();
     });
 
     $('btnCancel').addEventListener('click', async () => {
