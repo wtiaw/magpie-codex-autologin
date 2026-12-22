@@ -134,6 +134,7 @@ function collectState() {
         ? {
             email: state.runner.awaitingEmailCode.email || state.job.currentEmail || '',
             requestedAt: state.runner.awaitingEmailCode.requestedAt || 0,
+            reason: state.runner.awaitingEmailCode.reason || '',
           }
         : null,
     },
@@ -378,6 +379,7 @@ async function handleRequest(req, res) {
         originalEmail: body.originalEmail,
         password: body.password,
         totp: body.totp,
+        emailPassword: body.emailPassword,
         emailCodeUrl: body.emailCodeUrl,
       });
       if (!result.ok) {

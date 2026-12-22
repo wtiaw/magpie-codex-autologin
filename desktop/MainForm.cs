@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -199,6 +200,33 @@ public sealed class MainForm : Form
             core.Settings.IsZoomControlEnabled = false;
             core.Settings.IsSwipeNavigationEnabled = false;
             core.Settings.IsBuiltInErrorPageEnabled = false;
+            core.DownloadStarting += (_, args) =>
+            {
+                try
+                {
+                    var suggested = string.IsNullOrWhiteSpace(args.ResultFilePath)
+                        ? "magpie-download"
+                        : Path.GetFileName(args.ResultFilePath);
+                    if (string.IsNullOrWhiteSpace(suggested)) suggested = "magpie-download";
+                    var downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                    Directory.CreateDirectory(downloads);
+                    var target = Path.Combine(downloads, suggested);
+                    var stem = Path.GetFileNameWithoutExtension(suggested);
+                    var ext = Path.GetExtension(suggested);
+                    for (var i = 1; File.Exists(target); i++)
+                    {
+                        target = Path.Combine(downloads, $"{stem} ({i}){ext}");
+                    }
+                    args.ResultFilePath = target;
+                    // 隐藏 WebView2 默认下载弹层，直接静默保存到下载文件夹
+                    args.Handled = true;
+                }
+                catch
+                {
+                    args.Cancel = true;
+                    args.Handled = true;
+                }
+            };
             core.NewWindowRequested += (_, args) =>
             {
                 args.Handled = true;

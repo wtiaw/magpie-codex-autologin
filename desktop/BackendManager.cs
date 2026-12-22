@@ -119,6 +119,7 @@ public sealed class BackendManager : IDisposable
             ["loginMaxAttempts"] = 2,
             ["smsTimeoutSec"] = 120,
             ["emailCodeTimeoutSec"] = 180,
+            ["autoReadEmailCode"] = true,
         };
         var json = JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true });
         File.WriteAllText(ConfigPath, json + Environment.NewLine, new UTF8Encoding(false));

@@ -7,5 +7,6 @@
   "loginTimeoutSec": 120,
   "loginMaxAttempts": 2,
   "smsTimeoutSec": 120,
-  "emailCodeTimeoutSec": 180
+  "emailCodeTimeoutSec": 180,
+  "autoReadEmailCode": true
 }

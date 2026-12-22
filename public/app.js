@@ -181,7 +181,8 @@
     codeBox.classList.toggle('hidden', !pendingCode);
     if (pendingCode) {
       const email = pendingCode.email || job.currentEmail || '';
-      $('emailCodeHint').textContent = `已向 ${email} 发送验证码，请查收邮件后在下方输入 6 位数字验证码`;
+      const reason = pendingCode.reason ? `自动读取邮箱失败：${pendingCode.reason}。` : '';
+      $('emailCodeHint').textContent = `${reason}已向 ${email} 发送验证码，请查收邮件后在下方输入 6 位数字验证码`;
       if (wasHidden) {
         setTimeout(() => {
           const input = $('emailCodeInput');
@@ -438,7 +439,7 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
-      toast(`已导出账号配置（${filename}），文件包含明文密码与 2FA，请妥善保管`, 'ok');
+      toast(`已导出到下载文件夹（${filename}），文件包含明文密码与 2FA，请妥善保管`, 'ok');
     } catch (e) {
       toast(e.message || '导出失败', 'bad');
     }
@@ -494,20 +495,25 @@
     $('accEmail').value = acc ? acc.email : '';
     $('accPassword').value = '';
     $('accTotp').value = '';
+    $('accEmailPassword').value = '';
     $('accEmailCode').value = '';
     $('accPassword').required = isAdd;
     $('accTotp').required = isAdd;
     $('accPassword').placeholder = isAdd ? '登录密码' : '留空则保持原密码不变';
     $('accTotp').placeholder =
       isAdd ? 'https://2fa.run/2fa/xxxx 或 Base32 密钥' : '留空保持原 2FA（已配置）';
+    $('accEmailPassword').placeholder =
+      isAdd || !acc || !acc.hasEmailPassword
+        ? '自动登录 Gmail 用；留空默认使用上面的登录密码'
+        : '留空保持已配置的邮箱密码';
     $('accEmailCode').placeholder =
       isAdd || !acc || !acc.hasEmailCode
         ? '可选：邮箱取件 API 链接；留空则登录时手动输入验证码'
         : '留空保持已配置的邮箱验证码链接';
     $('accHint').textContent =
       isAdd
-        ? '支持 2fa.run 链接、裸 token 或 Base32 密钥，本质都是 TOTP。邮箱验证码链接可选：填写后自动轮询取码，留空则遇到邮箱验证码时在页面提示手动输入。'
-        : '邮箱可修改；密码、2FA 和邮箱验证码链接留空表示保持原值。2fa.run 链接与 Base32 密钥本质都是 TOTP。';
+        ? '默认自动登录 Gmail 邮箱读取验证码；若 Gmail 邮箱密码与登录密码不同，请填写「邮箱密码」。也可以填写邮箱验证码链接优先自动轮询；都不可用时会在任务横幅提示手动输入。'
+        : '邮箱可修改；密码、2FA、邮箱密码和邮箱验证码链接留空表示保持原值。自动读取邮箱验证码失败时会回退到手动输入。';
     $('accError').classList.add('hidden');
     $('accError').textContent = '';
     $('accSubmit').disabled = false;
@@ -529,6 +535,7 @@
       originalEmail: $('accOriginalEmail').value,
       password: $('accPassword').value,
       totp: $('accTotp').value.trim(),
+      emailPassword: $('accEmailPassword').value,
       emailCodeUrl: $('accEmailCode').value.trim(),
     };
     if (!body.email) {

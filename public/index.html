@@ -148,6 +148,10 @@
             <input id="accTotp" type="text" placeholder="粘贴 2fa.run 链接或 Base32 密钥（本质都是 TOTP）" autocomplete="off" spellcheck="false" />
           </label>
           <label class="field">
+            <span>邮箱密码（可选）</span>
+            <input id="accEmailPassword" type="password" placeholder="自动登录 Gmail 读取验证码用；留空默认使用上面的登录密码" autocomplete="new-password" />
+          </label>
+          <label class="field">
             <span>邮箱验证码链接（可选）</span>
             <input id="accEmailCode" type="url" placeholder="邮箱取件 API 链接；留空则登录时手动输入验证码" autocomplete="off" spellcheck="false" />
           </label>

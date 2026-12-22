@@ -7,6 +7,7 @@ import { startAddCodex } from './magpie.mjs';
 import { TotpService } from './totp.mjs';
 import { fetchSmsText, pollSmsCode } from './sms.mjs';
 import { fetchEmailCodeText, pollEmailCode } from './email.mjs';
+import { autoReadMailboxCode, emailProvider } from './mailbox.mjs';
 
 const CALLBACK_RE = /^http:\/\/localhost:1455\/auth\/callback/i;
 
@@ -314,7 +315,7 @@ export class LoginRunner {
     return last;
   }
 
-  waitForEmailCode(email, timeoutMs) {
+  waitForEmailCode(email, timeoutMs, reason = '') {
     if (this.awaitingEmailCode) {
       const previous = this.awaitingEmailCode;
       this.awaitingEmailCode = null;
@@ -328,7 +329,7 @@ export class LoginRunner {
         }
         reject(new Error(`等待邮箱验证码超时（${Math.round(timeoutMs / 1000)} 秒）`));
       }, timeoutMs);
-      this.awaitingEmailCode = { email, requestedAt: Date.now(), timer, resolve, reject };
+      this.awaitingEmailCode = { email, requestedAt: Date.now(), reason: String(reason || ''), timer, resolve, reject };
     });
   }
 
@@ -427,6 +428,7 @@ export class LoginRunner {
       let lastSmsSubmitAt = 0;
       let emailCodeAttempts = 0;
       let lastEmailCodeSubmitAt = 0;
+      let mailboxAutoAttempted = false;
       let phoneSubmitted = false;
       let phoneSubmittedAt = 0;
       let phoneAttempts = 0;
@@ -659,6 +661,7 @@ export class LoginRunner {
             const emailTimeoutMs = Math.max(30, this.cfg.emailCodeTimeoutSec || 180) * 1000;
             this.onStep('email-code', '等待邮箱验证码…');
             let code = '';
+            let autoError = '';
             if (account.emailCodeUrl) {
               this.log(`[${email}] 正在通过邮箱验证码链接自动获取验证码…`, 'info');
               code = await pollEmailCode({
@@ -672,11 +675,48 @@ export class LoginRunner {
                 () => emailCodeBaseline,
               );
             } else {
-              this.log(`[${email}] 登录要求邮箱验证码（Check your inbox），请在界面输入收到的数字验证码…`, 'warn');
-              this.onStep('email-code', '等待输入邮箱验证码…');
-              code = this.requestEmailCode
-                ? await this.requestEmailCode({ email, account, attempt: emailCodeAttempts + 1, timeoutMs: emailTimeoutMs })
-                : await this.waitForEmailCode(email, emailTimeoutMs);
+              if (this.cfg.autoReadEmailCode !== false && !mailboxAutoAttempted) {
+                mailboxAutoAttempted = true;
+                const provider = emailProvider(account.email);
+                if (provider === 'gmail') {
+                  try {
+                    this.log(`[${email}] 默认自动模式：正在自动登录 Gmail 邮箱获取验证码…`, 'info');
+                    this.onStep('email-code', '正在自动登录 Gmail 获取验证码…');
+                    code = await autoReadMailboxCode({
+                      browser,
+                      account,
+                      log: (m) => this.log(`[${email}] ${m}`),
+                      totp: this.totp,
+                      smsBaseline,
+                      userAgent: this.isHeadless ? this.loginUserAgent : '',
+                      timeoutMs: emailTimeoutMs,
+                    });
+                    if (code) {
+                      this.log(`[${email}] 已自动从 Gmail 读取到验证码`, 'success');
+                      this.onStep('email-code', '已自动读取邮箱验证码');
+                    }
+                  } catch (e) {
+                    autoError = String(e.message || e);
+                    this.log(`[${email}] 自动登录 Gmail 获取验证码失败: ${autoError}，改为手动输入验证码`, 'warn');
+                  }
+                } else if (provider) {
+                  autoError = provider === 'icloud' ? '暂不支持自动登录 iCloud 邮箱' : '暂不支持自动登录该邮箱类型';
+                  this.log(`[${email}] ${autoError}，改为手动输入验证码`, 'warn');
+                }
+              }
+              if (!code) {
+                this.log(`[${email}] 登录要求邮箱验证码（Check your inbox），请在界面输入收到的数字验证码…`, 'warn');
+                this.onStep('email-code', '等待输入邮箱验证码…');
+                code = this.requestEmailCode
+                  ? await this.requestEmailCode({
+                      email,
+                      account,
+                      attempt: emailCodeAttempts + 1,
+                      timeoutMs: emailTimeoutMs,
+                      reason: autoError,
+                    })
+                  : await this.waitForEmailCode(email, emailTimeoutMs, autoError);
+              }
             }
             if (this.cancelRequested) throw new Error('已取消登录');
             const cleanCode = String(code || '').replace(/\D/g, '');

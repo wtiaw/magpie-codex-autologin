@@ -260,7 +260,8 @@ async function main() {
       log: (text, level = 'info') => consoleLog(level, text),
       onStep: () => {},
       showBrowser: cfg.showBrowser,
-      requestEmailCode: async ({ email, timeoutMs }) => {
+      requestEmailCode: async ({ email, timeoutMs, reason }) => {
+        if (reason) consoleLog('warn', `[${email}] 自动读取邮箱失败: ${reason}`);
         consoleLog('warn', `[${email}] 登录要求邮箱验证码（Check your inbox），请输入邮件中收到的数字验证码…`);
         const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
         let timer = null;

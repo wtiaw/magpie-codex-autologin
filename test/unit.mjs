@@ -20,6 +20,7 @@ import { generateTotp, base32Decode, totpRemainingSeconds } from '../src/totp.mj
 import { parseRefreshOutput, buildStatuses, decodeJwtPayload, subscriptionInfoFromLogin } from '../src/magpie.mjs';
 import { parseSmsResponse } from '../src/sms.mjs';
 import { parseEmailCodeResponse } from '../src/email.mjs';
+import { emailProvider } from '../src/mailbox.mjs';
 import { isRetryableLoginFailure, LoginRunner } from '../src/login.mjs';
 
 let passed = 0;
@@ -234,6 +235,10 @@ test('解析纯文本、HTML、JSON 和无消息响应', () => {
     '111222',
   );
   assert.equal(parseEmailCodeResponse('phone 13194577108, date 2026-12-22').code, '');
+  assert.equal(emailProvider('user@gmail.com'), 'gmail');
+  assert.equal(emailProvider('user@googlemail.com'), 'gmail');
+  assert.equal(emailProvider('user@icloud.com'), 'icloud');
+  assert.equal(emailProvider('user@example.com'), 'other');
 });
 
 console.log('GUI 账号配置测试');
@@ -324,25 +329,28 @@ test('账号支持可选邮箱验证码链接并校验 URL', () => {
     email: 'mailcode@example.com',
     password: 'pw-mail',
     totp: FAKE_SECRET,
+    emailPassword: 'gmail-secret',
     emailCodeUrl: 'https://mail.example.com/inbox?token=xyz',
   });
   assert.equal(added.ok, true);
   const acc = loadAccountsStore(mailCfg).accounts.find((a) => a.email === 'mailcode@example.com');
   assert.equal(acc.emailCodeUrl, 'https://mail.example.com/inbox?token=xyz');
+  assert.equal(acc.emailPassword, 'gmail-secret');
   assert.equal(publicAccount(acc).hasEmailCode, true);
+  assert.equal(publicAccount(acc).hasEmailPassword, true);
   const kept = upsertAccount(mailCfg, {
     mode: 'update',
     email: 'mailcode@example.com',
     originalEmail: 'mailcode@example.com',
     password: '',
     totp: '',
+    emailPassword: '',
     emailCodeUrl: '',
   });
   assert.equal(kept.ok, true);
-  assert.equal(
-    loadAccountsStore(mailCfg).accounts.find((a) => a.email === 'mailcode@example.com').emailCodeUrl,
-    'https://mail.example.com/inbox?token=xyz',
-  );
+  const keptAcc = loadAccountsStore(mailCfg).accounts.find((a) => a.email === 'mailcode@example.com');
+  assert.equal(keptAcc.emailCodeUrl, 'https://mail.example.com/inbox?token=xyz');
+  assert.equal(keptAcc.emailPassword, 'gmail-secret');
 });
 
 test('导出账号配置为 JSON 并可原样解析还原', () => {
@@ -350,6 +358,7 @@ test('导出账号配置为 JSON 并可原样解析还原', () => {
     {
       email: 'export@example.com',
       password: 'pw-export',
+      emailPassword: 'gmail-pass',
       totpUrl: '',
       totpSecret: FAKE_SECRET,
       phone: '+15555550101',
@@ -358,12 +367,14 @@ test('导出账号配置为 JSON 并可原样解析还原', () => {
     },
   ]);
   assert.equal(payload.accounts.length, 1);
+  assert.equal(payload.accounts[0].emailPassword, 'gmail-pass');
   assert.equal(payload.accounts[0].emailCodeUrl, 'https://mail.example.com/inbox?token=def');
   const parsed = parseAccountsImport(JSON.stringify(payload));
   assert.equal(parsed.format, 'json');
   assert.equal(parsed.errors.length, 0);
   assert.equal(parsed.accounts.length, 1);
   assert.equal(parsed.accounts[0].emailCodeUrl, 'https://mail.example.com/inbox?token=def');
+  assert.equal(parsed.accounts[0].emailPassword, 'gmail-pass');
   assert.equal(parsed.accounts[0].totpSecret, FAKE_SECRET);
 });
 
@@ -382,6 +393,7 @@ test('导入 JSON/旧格式文本并按邮箱合并账号', () => {
       {
         email: 'old@example.com',
         password: 'pw-new',
+        emailPassword: 'gmail-new',
         totpUrl: '',
         totpSecret: FAKE_SECRET,
         phone: '',
@@ -404,6 +416,7 @@ test('导入 JSON/旧格式文本并按邮箱合并账号', () => {
   let store = loadAccountsStore(importCfg);
   assert.equal(store.accounts.length, 2);
   assert.equal(store.accounts.find((a) => a.email === 'old@example.com').password, 'pw-new');
+  assert.equal(store.accounts.find((a) => a.email === 'old@example.com').emailPassword, 'gmail-new');
   assert.equal(store.accounts.find((a) => a.email === 'old@example.com').emailCodeUrl, 'https://mail.example.com/inbox');
   res = importAccounts(importCfg, {
     content: `legacy2@example.com----pw3----http://2fa.run/2fa/${FAKE_SECRET}`,
@@ -511,8 +524,14 @@ testAsync('密码错误等确定性失败不自动重试', async () => {
 });
 testAsync('等待邮箱验证码时可由界面提交并恢复登录流程', async () => {
   const fake = { awaitingEmailCode: null };
-  const pending = LoginRunner.prototype.waitForEmailCode.call(fake, 'mail@example.com', 1000);
+  const pending = LoginRunner.prototype.waitForEmailCode.call(
+    fake,
+    'mail@example.com',
+    1000,
+    'Gmail 邮箱密码错误',
+  );
   assert.equal(fake.awaitingEmailCode.email, 'mail@example.com');
+  assert.equal(fake.awaitingEmailCode.reason, 'Gmail 邮箱密码错误');
   const invalid = LoginRunner.prototype.submitEmailCode.call(fake, 'abc');
   assert.equal(invalid.ok, false);
   const submitted = LoginRunner.prototype.submitEmailCode.call(fake, ' 123 456 ');

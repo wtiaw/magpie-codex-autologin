@@ -99,6 +99,7 @@ export function parseCredentialLine(rawLine, lineNumber) {
     email,
     emailLower: email.toLowerCase(),
     password,
+    emailPassword: '',
     totpUrl: '',
     totpSecret: '',
     phone: '',
@@ -168,6 +169,7 @@ export function publicAccount(account) {
     email: account.email,
     lineNumber: account.lineNumber,
     hasPassword: Boolean(account.password),
+    hasEmailPassword: Boolean(account.emailPassword),
     hasTotp: account.totpKind !== 'none',
     hasSms: Boolean(account.smsUrl),
     hasEmailCode: Boolean(account.emailCodeUrl),
@@ -195,6 +197,7 @@ function accountFromRecord(item, index) {
     email,
     emailLower: email.toLowerCase(),
     password,
+    emailPassword: String(item.emailPassword || ''),
     totpUrl: String(item.totpUrl || '').trim(),
     totpSecret: String(item.totpSecret || '').trim().toUpperCase(),
     phone: String(item.phone || '').trim(),
@@ -245,6 +248,7 @@ export function saveAccountsStore(cfg, accounts) {
     accounts: accounts.map((a) => ({
       email: a.email,
       password: a.password,
+      emailPassword: a.emailPassword || '',
       totpUrl: a.totpUrl || '',
       totpSecret: a.totpSecret || '',
       phone: a.phone || '',
@@ -288,12 +292,13 @@ export function ensureAccountsStore(cfg) {
   return loadAccountsStore(cfg);
 }
 
-export function validateAccountFields({ email, password, totp, emailCodeUrl }) {
+export function validateAccountFields({ email, password, totp, emailPassword, emailCodeUrl }) {
   const errors = [];
   const cleanEmail = String(email ?? '').trim();
   if (!cleanEmail) errors.push('请填写邮箱');
   else if (!EMAIL_RE.test(cleanEmail)) errors.push('邮箱格式不正确');
   const pass = password === undefined || password === null ? '' : String(password);
+  const mailPass = emailPassword === undefined || emailPassword === null ? '' : String(emailPassword);
   const totpRaw = String(totp ?? '').trim();
   let totpKind = null;
   if (totpRaw) {
@@ -313,7 +318,16 @@ export function validateAccountFields({ email, password, totp, emailCodeUrl }) {
       errors.push('邮箱验证码链接格式不正确，需为 http(s) 链接');
     }
   }
-  return { ok: errors.length === 0, errors, email: cleanEmail, password: pass, totpRaw, totpKind, emailCodeUrl: codeUrl };
+  return {
+    ok: errors.length === 0,
+    errors,
+    email: cleanEmail,
+    password: pass,
+    emailPassword: mailPass,
+    totpRaw,
+    totpKind,
+    emailCodeUrl: codeUrl,
+  };
 }
 
 function applyTotpInput(acc, totpRaw) {
@@ -330,7 +344,7 @@ function applyTotpInput(acc, totpRaw) {
   else if (k.type === 'totpToken') acc.totpUrl = `https://2fa.run/2fa/${k.value}`;
 }
 
-export function upsertAccount(cfg, { mode = 'add', email, originalEmail, password, totp, emailCodeUrl }) {
+export function upsertAccount(cfg, { mode = 'add', email, originalEmail, password, totp, emailPassword, emailCodeUrl }) {
   let store;
   try {
     store = ensureAccountsStore(cfg);
@@ -338,7 +352,7 @@ export function upsertAccount(cfg, { mode = 'add', email, originalEmail, passwor
     return { ok: false, error: `无法读取账号配置: ${e.message}` };
   }
   const accounts = store.accounts.slice();
-  const v = validateAccountFields({ email, password, totp, emailCodeUrl });
+  const v = validateAccountFields({ email, password, totp, emailPassword, emailCodeUrl });
   const isUpdate = mode === 'update';
   if (!v.ok) return { ok: false, error: v.errors.join('；') };
   const idx = isUpdate ? accounts.findIndex((a) => a.emailLower === String(originalEmail ?? '').toLowerCase()) : -1;
@@ -356,6 +370,7 @@ export function upsertAccount(cfg, { mode = 'add', email, originalEmail, passwor
     email: v.email,
     emailLower: v.email.toLowerCase(),
     password: v.password || base?.password || '',
+    emailPassword: v.emailPassword || base?.emailPassword || '',
     totpUrl: base?.totpUrl || '',
     totpSecret: base?.totpSecret || '',
     phone: base?.phone || '',
@@ -405,6 +420,7 @@ export function exportAccountsPayload(accounts) {
     accounts: (accounts || []).map((a) => ({
       email: a.email,
       password: a.password,
+      emailPassword: a.emailPassword || '',
       totpUrl: a.totpUrl || '',
       totpSecret: a.totpSecret || '',
       phone: a.phone || '',
@@ -420,6 +436,7 @@ function normalizeImportedRecord(item, index) {
   if (!EMAIL_RE.test(email)) throw new Error(`第 ${index + 1} 个账号邮箱格式不合法: ${email}`);
   const password = String(item.password ?? '');
   if (!password) throw new Error(`第 ${index + 1} 个账号缺少密码`);
+  const emailPassword = String(item.emailPassword ?? '');
   let totpUrl = String(item.totpUrl ?? '').trim();
   let totpSecret = String(item.totpSecret ?? '').trim().toUpperCase();
   const rawTotp = String(item.totp ?? '').trim();
@@ -467,6 +484,7 @@ function normalizeImportedRecord(item, index) {
     email,
     emailLower: email.toLowerCase(),
     password,
+    emailPassword,
     totpUrl,
     totpSecret,
     totpKind: totpUrl ? '2fa.run' : totpSecret ? 'secret' : 'none',
@@ -516,6 +534,7 @@ export function parseAccountsImport(text) {
       email: a.email,
       emailLower: a.emailLower,
       password: a.password,
+      emailPassword: '',
       totpUrl: a.totpUrl || '',
       totpSecret: a.totpSecret || '',
       totpKind: a.totpKind,
