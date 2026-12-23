@@ -1097,6 +1097,10 @@ body {
   overflow-wrap: anywhere;
 }
 
+.confirm-extra {
+  color: var(--text-2);
+}
+
 .logs-card {
   overflow: hidden;
 }

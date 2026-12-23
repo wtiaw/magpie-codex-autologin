@@ -52,9 +52,42 @@ function normalizeStoredMailbox(item, index) {
   };
 }
 
+function normalizeBoundRecord(item, index = 0) {
+  if (!item || typeof item !== 'object') throw new Error(`第 ${index + 1} 条已绑定记录格式错误`);
+  const email = String(item.email || '').trim();
+  if (!EMAIL_RE.test(email)) throw new Error(`第 ${index + 1} 条已绑定记录邮箱不合法: ${email}`);
+  return {
+    email,
+    emailLower: email.toLowerCase(),
+    boundAccount: String(item.boundAccount || '').trim(),
+    boundEmail: String(item.boundEmail || '').trim(),
+    boundAt: String(item.boundAt || '').trim(),
+    removedAt: String(item.removedAt || '').trim(),
+  };
+}
+
+function normalizeBoundHistory(list) {
+  const out = [];
+  const seen = new Set();
+  const errors = [];
+  (Array.isArray(list) ? list : []).forEach((item, idx) => {
+    try {
+      const rec = normalizeBoundRecord(item, idx);
+      if (!rec.boundAccount || seen.has(rec.emailLower)) return;
+      seen.add(rec.emailLower);
+      out.push(rec);
+    } catch (e) {
+      errors.push(e.message || `第 ${idx + 1} 条已绑定记录无效`);
+    }
+  });
+  return { boundHistory: out, errors };
+}
+
 export function loadMailboxStore(cfg) {
   const file = mailboxesFileFor(cfg);
-  if (!fs.existsSync(file)) return { filePath: file, exists: false, mailboxes: [], errors: [] };
+  if (!fs.existsSync(file)) {
+    return { filePath: file, exists: false, mailboxes: [], boundHistory: [], errors: [] };
+  }
   let data;
   try {
     data = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -63,6 +96,7 @@ export function loadMailboxStore(cfg) {
       filePath: file,
       exists: true,
       mailboxes: [],
+      boundHistory: [],
       errors: [`邮箱库配置解析失败: ${file} (${e.message})`],
     };
   }
@@ -80,12 +114,46 @@ export function loadMailboxStore(cfg) {
       errors.push(e.message || `第 ${idx + 1} 个邮箱记录无效`);
     }
   });
-  return { filePath: file, exists: true, mailboxes, errors };
+  const historyParsed = normalizeBoundHistory(!Array.isArray(data) && data ? data.boundHistory : []);
+  // 当前仍在邮箱库里的已绑定邮箱也写入历史记录（用于移除后仍保留已使用记录）。
+  const historySeen = new Set(historyParsed.boundHistory.map((h) => h.emailLower));
+  const boundHistory = historyParsed.boundHistory.slice();
+  for (const m of mailboxes) {
+    if (m.boundAccount && !historySeen.has(m.emailLower)) {
+      historySeen.add(m.emailLower);
+      boundHistory.push({
+        email: m.email,
+        emailLower: m.emailLower,
+        boundAccount: m.boundAccount,
+        boundEmail: m.boundEmail || m.email,
+        boundAt: m.boundAt || '',
+        removedAt: '',
+      });
+    }
+  }
+  return {
+    filePath: file,
+    exists: true,
+    mailboxes,
+    boundHistory,
+    errors: [...errors, ...historyParsed.errors],
+  };
 }
 
-export function saveMailboxStore(cfg, mailboxes) {
+function existingBoundHistory(file) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(data) && data) return normalizeBoundHistory(data.boundHistory).boundHistory;
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function saveMailboxStore(cfg, mailboxes, boundHistory) {
   const file = mailboxesFileFor(cfg);
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const history = Array.isArray(boundHistory) ? boundHistory : existingBoundHistory(file);
   const payload = {
     version: 1,
     mailboxes: (mailboxes || []).map((m) => ({
@@ -97,6 +165,15 @@ export function saveMailboxStore(cfg, mailboxes) {
       boundEmail: m.boundEmail || '',
       boundAt: m.boundAt || '',
     })),
+    boundHistory: (history || [])
+      .filter((h) => h && h.emailLower && h.boundAccount)
+      .map((h) => ({
+        email: h.email,
+        boundAccount: h.boundAccount,
+        boundEmail: h.boundEmail || h.email,
+        boundAt: h.boundAt || '',
+        removedAt: h.removedAt || '',
+      })),
   };
   const body = JSON.stringify(payload, null, 2) + '\n';
   const tmp = `${file}.tmp-${process.pid}`;
@@ -176,29 +253,41 @@ export function importMailboxes(cfg, { content } = {}) {
     };
   }
   const mailboxes = store.mailboxes.slice();
+  const boundHistory = store.boundHistory.slice();
   let added = 0;
   let updated = 0;
   for (const incoming of parsed.mailboxes) {
     const idx = mailboxes.findIndex((m) => m.emailLower === incoming.emailLower);
     if (idx >= 0) {
       const base = mailboxes[idx];
+      const hist = boundHistory.find((h) => h.emailLower === incoming.emailLower);
       mailboxes[idx] = {
         ...base,
         password: incoming.password || base.password,
         clientId: incoming.clientId || base.clientId,
         refreshToken: incoming.refreshToken || base.refreshToken,
-        boundAccount: base.boundAccount || '',
-        boundEmail: base.boundEmail || '',
-        boundAt: base.boundAt || '',
+        boundAccount: base.boundAccount || (hist && hist.boundAccount) || '',
+        boundEmail: base.boundEmail || (hist && hist.boundEmail) || '',
+        boundAt: base.boundAt || (hist && hist.boundAt) || '',
       };
       updated += 1;
     } else {
-      mailboxes.push(incoming);
+      const hist = boundHistory.find((h) => h.emailLower === incoming.emailLower);
+      mailboxes.push(
+        hist
+          ? {
+              ...incoming,
+              boundAccount: hist.boundAccount || '',
+              boundEmail: hist.boundEmail || incoming.email,
+              boundAt: hist.boundAt || '',
+            }
+          : incoming,
+      );
       added += 1;
     }
   }
   try {
-    saveMailboxStore(cfg, mailboxes);
+    saveMailboxStore(cfg, mailboxes, boundHistory);
   } catch (e) {
     return {
       ok: false,
@@ -219,15 +308,17 @@ export function upsertMailbox(cfg, mailbox) {
   if (!password) return { ok: false, error: '邮箱密码不能为空' };
   const store = loadMailboxStore(cfg);
   const mailboxes = store.mailboxes.slice();
+  const boundHistory = store.boundHistory.slice();
+  const hist = boundHistory.find((h) => h.emailLower === email.toLowerCase());
   const rec = {
     email,
     emailLower: email.toLowerCase(),
     password,
     clientId: String(mailbox.clientId || '').trim(),
     refreshToken: String(mailbox.refreshToken || '').trim(),
-    boundAccount: '',
-    boundEmail: '',
-    boundAt: '',
+    boundAccount: (hist && hist.boundAccount) || '',
+    boundEmail: (hist && hist.boundEmail) || '',
+    boundAt: (hist && hist.boundAt) || '',
   };
   const idx = mailboxes.findIndex((m) => m.emailLower === rec.emailLower);
   if (idx >= 0) {
@@ -241,7 +332,7 @@ export function upsertMailbox(cfg, mailbox) {
   }
   else mailboxes.push(rec);
   try {
-    saveMailboxStore(cfg, mailboxes);
+    saveMailboxStore(cfg, mailboxes, boundHistory);
   } catch (e) {
     return { ok: false, error: `保存邮箱库失败: ${e.message}` };
   }
@@ -252,6 +343,7 @@ export function updateMailboxTokens(cfg, email, patch = {}) {
   const store = loadMailboxStore(cfg);
   const target = String(email || '').trim().toLowerCase();
   const mailboxes = store.mailboxes.slice();
+  const boundHistory = store.boundHistory.slice();
   const idx = mailboxes.findIndex((m) => m.emailLower === target);
   if (idx < 0) return false;
   const base = mailboxes[idx];
@@ -266,7 +358,7 @@ export function updateMailboxTokens(cfg, email, patch = {}) {
   }
   if (!changed) return true;
   try {
-    saveMailboxStore(cfg, mailboxes);
+    saveMailboxStore(cfg, mailboxes, boundHistory);
     return true;
   } catch {
     return false;
@@ -276,20 +368,48 @@ export function updateMailboxTokens(cfg, email, patch = {}) {
 export function removeMailbox(cfg, email) {
   const target = String(email || '').trim().toLowerCase();
   const store = loadMailboxStore(cfg);
+  const targetMailbox = store.mailboxes.find((m) => m.emailLower === target);
+  if (!targetMailbox) return { ok: false, error: '邮箱不存在' };
   const mailboxes = store.mailboxes.filter((m) => m.emailLower !== target);
-  if (mailboxes.length === store.mailboxes.length) return { ok: false, error: '邮箱不存在' };
+  const boundHistory = store.boundHistory.slice();
+  let historyKept = false;
+  if (targetMailbox.boundAccount) {
+    historyKept = true;
+    const record = {
+      email: targetMailbox.email,
+      emailLower: targetMailbox.emailLower,
+      boundAccount: targetMailbox.boundAccount,
+      boundEmail: targetMailbox.boundEmail || targetMailbox.email,
+      boundAt: targetMailbox.boundAt || '',
+      removedAt: new Date().toISOString(),
+    };
+    const hi = boundHistory.findIndex((h) => h.emailLower === target);
+    if (hi >= 0) boundHistory[hi] = { ...boundHistory[hi], ...record };
+    else boundHistory.push(record);
+  }
   try {
-    saveMailboxStore(cfg, mailboxes);
+    saveMailboxStore(cfg, mailboxes, boundHistory);
   } catch (e) {
     return { ok: false, error: `保存邮箱库失败: ${e.message}` };
   }
-  return { ok: true, email: String(email || '').trim() };
+  return {
+    ok: true,
+    email: targetMailbox.email,
+    boundAccount: targetMailbox.boundAccount || '',
+    historyKept,
+  };
 }
 
 export function findMailbox(cfg, email) {
   const target = String(email || '').trim().toLowerCase();
   const store = loadMailboxStore(cfg);
   return store.mailboxes.find((m) => m.emailLower === target) || null;
+}
+
+export function findBoundHistory(cfg, email) {
+  const target = String(email || '').trim().toLowerCase();
+  const store = loadMailboxStore(cfg);
+  return store.boundHistory.find((h) => h.emailLower === target) || null;
 }
 
 export function publicMailbox(mailbox) {
@@ -333,6 +453,7 @@ export function markMailboxBound(cfg, email, { boundAccount, boundEmail } = {}) 
   if (!target || !account) return { ok: false, error: '缺少邮箱或绑定账号信息' };
   const store = loadMailboxStore(cfg);
   const mailboxes = store.mailboxes.slice();
+  const boundHistory = store.boundHistory.slice();
   const idx = mailboxes.findIndex((m) => m.emailLower === target);
   if (idx < 0) return { ok: false, error: '邮箱库中找不到该邮箱' };
   const base = mailboxes[idx];
@@ -345,8 +466,19 @@ export function markMailboxBound(cfg, email, { boundAccount, boundEmail } = {}) 
     boundEmail: String(boundEmail || base.email || '').trim(),
     boundAt: base.boundAt || new Date().toISOString(),
   };
+  const record = {
+    email: base.email,
+    emailLower: base.emailLower,
+    boundAccount: account,
+    boundEmail: mailboxes[idx].boundEmail,
+    boundAt: mailboxes[idx].boundAt,
+    removedAt: '',
+  };
+  const hi = boundHistory.findIndex((h) => h.emailLower === target);
+  if (hi >= 0) boundHistory[hi] = { ...boundHistory[hi], ...record };
+  else boundHistory.push(record);
   try {
-    saveMailboxStore(cfg, mailboxes);
+    saveMailboxStore(cfg, mailboxes, boundHistory);
   } catch (e) {
     return { ok: false, error: `保存邮箱库失败: ${e.message}` };
   }

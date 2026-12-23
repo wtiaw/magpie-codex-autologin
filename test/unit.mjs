@@ -47,6 +47,7 @@ import {
   publicMailbox,
   upsertMailbox,
   markMailboxBound,
+  findBoundHistory,
 } from '../src/mailboxes.mjs';
 import {
   outlookFingerprint,
@@ -732,6 +733,23 @@ test('邮箱库导入、更新保留 OAuth 字段、合并凭据与移除', () =
   assert.equal(loadMailboxStore(mailCfg).mailboxes.length, 1);
   assert.equal(findMailbox(mailCfg, 'a@outlook.com').email, 'a@outlook.com');
   assert.equal(importMailboxes(mailCfg, { content: 'badline' }).ok, false);
+  // 已绑定邮箱可以移除，但会保留已使用记录并阻止再次用于换绑
+  const removedBound = removeMailbox(mailCfg, 'a@outlook.com');
+  assert.equal(removedBound.ok, true);
+  assert.equal(removedBound.historyKept, true);
+  assert.equal(removedBound.boundAccount, 'old-account@gmail.com');
+  assert.equal(findMailbox(mailCfg, 'a@outlook.com'), null);
+  const hist = findBoundHistory(mailCfg, 'a@outlook.com');
+  assert.equal(hist.boundAccount, 'old-account@gmail.com');
+  assert.ok(hist.removedAt);
+  // 重新导入该邮箱会恢复绑定标记，但已使用记录不会清除
+  const reimport = importMailboxes(mailCfg, { content: 'a@outlook.com----pw-reimport' });
+  assert.equal(reimport.ok, true);
+  assert.equal(reimport.added, 1);
+  const restored = findMailbox(mailCfg, 'a@outlook.com');
+  assert.equal(restored.boundAccount, 'old-account@gmail.com');
+  assert.equal(restored.password, 'pw-reimport');
+  assert.equal(findBoundHistory(mailCfg, 'a@outlook.com').boundAccount, 'old-account@gmail.com');
 });
 
 test('从 Outlook 邮件提取验证码与指纹', () => {

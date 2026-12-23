@@ -5,7 +5,7 @@
   let lastLogKey = '';
   let pollTimer = null;
   let toastTimer = null;
-  let pendingDeleteEmail = '';
+  let confirmState = { type: '', email: '' };
   let rebindContext = { email: '', newEmail: '' };
   const REBIND_STEPS = ['verify-mailbox', 'send-code', 'read-code', 'confirm'];
   let rebindWatchTimer = null;
@@ -219,7 +219,7 @@
             </div>
             <div class="mailbox-actions">
               <button type="button" class="btn btn-sm" data-mailbox-verify="${escapeHtml(m.email)}" ${busy || checking ? 'disabled' : ''}>${checking ? '验证中…' : '验证收信'}</button>
-              ${m.boundAccount ? '' : `<button type="button" class="btn btn-sm btn-remove" data-mailbox-delete="${escapeHtml(m.email)}" ${busy ? 'disabled' : ''}>移除</button>`}
+              <button type="button" class="btn btn-sm btn-remove" data-mailbox-delete="${escapeHtml(m.email)}" ${busy ? 'disabled' : ''}>移除</button>
             </div>
           </div>`;
       })
@@ -652,13 +652,31 @@
   }
 
   function askDeleteAccount(email) {
-    pendingDeleteEmail = email;
     $('confirmText').innerHTML = `确定要从账号配置中移除 <strong>${escapeHtml(email)}</strong> 吗？`;
+    $('confirmTitle').textContent = '移除账号';
+    $('confirmHint').textContent = '仅从本工具的账号配置中移除，不会删除 magpie 中已经登录的账号。';
+    $('confirmOk').textContent = '移除';
+    confirmState = { type: 'account', email };
+    $('confirmModal').classList.remove('hidden');
+  }
+
+  function askDeleteMailbox(email) {
+    const m = ((data && data.mailboxes) || []).find((x) => x.email.toLowerCase() === String(email || '').toLowerCase());
+    const bound = m && m.boundAccount;
+    $('confirmTitle').textContent = '移除邮箱';
+    $('confirmText').innerHTML =
+      `确定要从邮箱库中移除 <strong>${escapeHtml(email)}</strong> 吗？` +
+      (bound
+        ? `<br><span class="confirm-extra">该邮箱已绑定账号 <strong>${escapeHtml(m.boundAccount)}</strong>，移除后会保留“已使用”记录，仍不能再次用于其他账号换绑。</span>`
+        : '');
+    $('confirmHint').textContent = '仅从本工具邮箱库中移除，不影响已登录的 OpenAI 账号。';
+    $('confirmOk').textContent = '移除';
+    confirmState = { type: 'mailbox', email };
     $('confirmModal').classList.remove('hidden');
   }
 
   function closeConfirmModal() {
-    pendingDeleteEmail = '';
+    confirmState = { type: '', email: '' };
     $('confirmModal').classList.add('hidden');
   }
 
@@ -1020,16 +1038,17 @@
   }
 
   async function deleteLibraryMailbox(email) {
-    try {
-      const res = await api('/api/mailboxes/delete', 'POST', { email });
-      if (res.state) {
-        data = res.state;
-        render();
-      }
-      toast(`已从邮箱库移除 ${email}`, 'ok');
-    } catch (e) {
-      toast(e.message || '移除邮箱失败', 'bad');
+    const res = await api('/api/mailboxes/delete', 'POST', { email });
+    if (res.state) {
+      data = res.state;
+      render();
     }
+    if (res.boundAccount) {
+      toast(`已从邮箱库移除 ${email}（保留已使用记录 → ${res.boundAccount}，不能再次用于换绑）`, 'ok', 6500);
+    } else {
+      toast(`已从邮箱库移除 ${email}`, 'ok');
+    }
+    return res;
   }
 
   function openMailboxModal() {
@@ -1122,21 +1141,26 @@
     }
   }
 
-  async function confirmDeleteAccount() {
-    const email = pendingDeleteEmail;
-    if (!email) return;
+  async function confirmRemove() {
+    const { type, email } = confirmState;
+    if (!type || !email) return;
     const btn = $('confirmOk');
     const oldText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '移除中…';
     try {
-      const res = await api('/api/accounts/delete', 'POST', { email });
-      if (res.state) {
-        data = res.state;
-        render();
+      if (type === 'mailbox') {
+        await deleteLibraryMailbox(email);
+        closeConfirmModal();
+      } else {
+        const res = await api('/api/accounts/delete', 'POST', { email });
+        if (res.state) {
+          data = res.state;
+          render();
+        }
+        closeConfirmModal();
+        toast(`已移除账号 ${email}`, 'ok');
       }
-      closeConfirmModal();
-      toast(`已移除账号 ${email}`, 'ok');
     } catch (e) {
       closeConfirmModal();
       toast(e.message || '移除失败', 'bad');
@@ -1178,7 +1202,7 @@
       const delBtn = ev.target.closest('[data-mailbox-delete]');
       if (delBtn) {
         if (delBtn.disabled) return;
-        deleteLibraryMailbox(delBtn.getAttribute('data-mailbox-delete'));
+        askDeleteMailbox(delBtn.getAttribute('data-mailbox-delete'));
       }
     });
 
@@ -1277,7 +1301,7 @@
     $('confirmModal').addEventListener('click', (ev) => {
       if (ev.target === $('confirmModal')) closeConfirmModal();
     });
-    $('confirmOk').addEventListener('click', confirmDeleteAccount);
+    $('confirmOk').addEventListener('click', confirmRemove);
 
     document.addEventListener('keydown', (ev) => {
       if (ev.key !== 'Escape') return;

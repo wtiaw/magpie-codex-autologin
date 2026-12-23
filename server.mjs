@@ -31,6 +31,7 @@ import {
   mergeMailboxCredentials,
   mailboxProvider,
   markMailboxBound,
+  findBoundHistory,
 } from './src/mailboxes.mjs';
 import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode } from './src/outlook.mjs';
 import { getImapFingerprint, pollImapCode } from './src/imap.mjs';
@@ -598,20 +599,26 @@ async function handleRequest(req, res) {
         return;
       }
       const body = await readBody(req);
-      const existingMailbox = findMailbox(cfg, body.email);
-      if (existingMailbox && existingMailbox.boundAccount) {
-        sendJson(res, 409, {
-          error: `该邮箱已绑定账号 ${existingMailbox.boundAccount}，不能移除或重复使用`,
-        });
-        return;
-      }
       const result = removeMailbox(cfg, body.email);
       if (!result.ok) {
         sendJson(res, 400, { error: result.error || '移除失败' });
         return;
       }
-      addLog(`已从邮箱库移除: ${result.email}`, 'info');
-      sendJson(res, 200, { ok: true, email: result.email, state: collectState() });
+      if (result.boundAccount) {
+        addLog(
+          `已从邮箱库移除: ${result.email}（保留已使用记录 → 账号 ${result.boundAccount}，不能再次用于换绑）`,
+          'info',
+        );
+      } else {
+        addLog(`已从邮箱库移除: ${result.email}`, 'info');
+      }
+      sendJson(res, 200, {
+        ok: true,
+        email: result.email,
+        boundAccount: result.boundAccount || '',
+        historyKept: Boolean(result.historyKept),
+        state: collectState(),
+      });
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/begin') {
@@ -648,6 +655,13 @@ async function handleRequest(req, res) {
       if (existingMailbox && existingMailbox.boundAccount) {
         sendJson(res, 409, {
           error: `该邮箱已绑定账号 ${existingMailbox.boundAccount}，不能重复用于换绑`,
+        });
+        return;
+      }
+      const boundRecord = findBoundHistory(cfg, newEmail);
+      if (boundRecord && boundRecord.boundAccount) {
+        sendJson(res, 409, {
+          error: `该邮箱曾绑定账号 ${boundRecord.boundAccount}，已标记为已使用，不能再次用于换绑`,
         });
         return;
       }
