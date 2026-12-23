@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -64,8 +65,23 @@ import {
   normalizeOutlookRestMessage,
 } from '../src/outlook.mjs';
 import { parseImapMessage, extractImapCode, extractImapText } from '../src/imap.mjs';
-import { getAppVersion, compareVersions, parseVersion, parseReleaseTagFromUrl, checkForUpdates } from '../src/update.mjs';
-import { loadConfig } from '../src/config.mjs';
+import {
+  UPDATE_EXIT_CODE,
+  getAppVersion,
+  compareVersions,
+  parseVersion,
+  parseReleaseTagFromUrl,
+  parseExpandedAssetsHtml,
+  extractApiAssetDigest,
+  getSelfUpdateContext,
+  isTrustedDownloadUrl,
+  updatesDirFor,
+  checkTargetDirWritable,
+  verifyDownloadedExe,
+  downloadUpdateFile,
+  checkForUpdates,
+} from '../src/update.mjs';
+import { loadConfig, CONFIG_PATH } from '../src/config.mjs';
 import {
   normalizeAutoCheckIntervalMin,
   loadAutoReloginState,
@@ -1037,9 +1053,148 @@ test('版本号解析与比较', () => {
   assert.equal(getAppVersion(), String(pkg.version));
 });
 
-testAsync('检查更新优先走 Releases 重定向，避开 GitHub API 403 限流', async () => {
+test('解析 GitHub expanded_assets HTML 中的 EXE 下载链接与 SHA-256 摘要', () => {
+  const exeDigest = 'CC86AFB01234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12345678';
+  const zipDigest = '1111111111111111111111111111111111111111111111111111111111111111';
+  const html = `
+    <ul>
+      <li class="Box-row d-flex">
+        <a href="/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/MagpieCodexAutoLogin.exe" class="Truncate">
+          <span>MagpieCodexAutoLogin.exe</span>
+        </a>
+        <span>sha256:cc86afb0...</span>
+        <clipboard-copy value="sha256:${exeDigest}" aria-label="Copy digest"></clipboard-copy>
+      </li>
+      <li class="Box-row d-flex">
+        <a href="/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/notes.zip">notes.zip</a>
+        <clipboard-copy value="sha256:${zipDigest}"></clipboard-copy>
+      </li>
+    </ul>
+  `;
+  const parsed = parseExpandedAssetsHtml(html);
+  assert.equal(
+    parsed.downloadUrl,
+    'https://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/MagpieCodexAutoLogin.exe',
+  );
+  assert.equal(parsed.sha256, exeDigest.toLowerCase());
+
+  // 文本节点形式 >sha256:...<
+  const inlineHtml = `
+    <div>
+      <a href="/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/CustomApp.exe">CustomApp.exe</a>
+      <code>sha256:${zipDigest}</code>
+    </div>
+  `;
+  const inlineParsed = parseExpandedAssetsHtml(inlineHtml);
+  assert.equal(
+    inlineParsed.downloadUrl,
+    'https://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/CustomApp.exe',
+  );
+  assert.equal(inlineParsed.sha256, zipDigest);
+
+  // EXE 所在项缺少摘要时不能串读其他资产的摘要
+  const missingDigestHtml = `
+    <ul>
+      <li class="Box-row">
+        <a href="/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/MagpieCodexAutoLogin.exe">MagpieCodexAutoLogin.exe</a>
+      </li>
+      <li class="Box-row">
+        <a href="/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/other.zip">other.zip</a>
+        <clipboard-copy value="sha256:${zipDigest}"></clipboard-copy>
+      </li>
+    </ul>
+  `;
+  const missingParsed = parseExpandedAssetsHtml(missingDigestHtml);
+  assert.equal(
+    missingParsed.downloadUrl,
+    'https://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/MagpieCodexAutoLogin.exe',
+  );
+  assert.equal(missingParsed.sha256, '');
+  assert.deepEqual(parseExpandedAssetsHtml('<html>no assets</html>'), { downloadUrl: '', sha256: '' });
+
+  assert.equal(extractApiAssetDigest({ digest: `sha256:${exeDigest}` }), exeDigest.toLowerCase());
+  assert.equal(extractApiAssetDigest({ digest: 'md5:1234' }), '');
+  assert.equal(extractApiAssetDigest(null), '');
+});
+
+test('校验受信任的更新下载地址', () => {
+  assert.equal(
+    isTrustedDownloadUrl('https://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/MagpieCodexAutoLogin.exe'),
+    true,
+  );
+  assert.equal(isTrustedDownloadUrl('https://evil.example.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/a.exe'), false);
+  assert.equal(isTrustedDownloadUrl('https://github.com/other/repo/releases/download/v1.9.6/MagpieCodexAutoLogin.exe'), false);
+  assert.equal(isTrustedDownloadUrl('https://github.com/wtiaw/magpie-codex-autologin/releases/download/../../evil/a.exe'), false);
+  assert.equal(isTrustedDownloadUrl('http://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.6/a.exe'), false);
+  assert.equal(isTrustedDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/123'), false);
+  assert.equal(
+    isTrustedDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/123', undefined, {
+      allowRedirectHost: true,
+    }),
+    true,
+  );
+  assert.equal(isTrustedDownloadUrl('javascript:alert(1)'), false);
+  assert.equal(isTrustedDownloadUrl(''), false);
+});
+
+test('自更新运行上下文、更新目录与目标目录可写性检查', () => {
+  assert.equal(UPDATE_EXIT_CODE, 42);
+  assert.deepEqual(
+    getSelfUpdateContext({
+      CODEX_AUTOLOGIN_APP_EXE: 'C:\\Apps\\MagpieCodexAutoLogin.exe',
+      CODEX_AUTOLOGIN_PARENT_PID: '12345',
+    }),
+    { canSelfUpdate: true, appExe: 'C:\\Apps\\MagpieCodexAutoLogin.exe', parentPid: 12345 },
+  );
+  assert.equal(
+    getSelfUpdateContext({
+      CODEX_AUTOLOGIN_APP_EXE: 'C:\\Apps\\MagpieCodexAutoLogin.EXE',
+      CODEX_AUTOLOGIN_PARENT_PID: '99',
+    }).canSelfUpdate,
+    true,
+  );
+  assert.equal(
+    getSelfUpdateContext({
+      CODEX_AUTOLOGIN_APP_EXE: 'C:\\Apps\\server.mjs',
+      CODEX_AUTOLOGIN_PARENT_PID: '12345',
+    }).canSelfUpdate,
+    false,
+  );
+  assert.equal(
+    getSelfUpdateContext({
+      CODEX_AUTOLOGIN_APP_EXE: 'C:\\Apps\\MagpieCodexAutoLogin.exe',
+      CODEX_AUTOLOGIN_PARENT_PID: '0',
+    }).canSelfUpdate,
+    false,
+  );
+  assert.equal(
+    getSelfUpdateContext({
+      CODEX_AUTOLOGIN_APP_EXE: 'C:\\Apps\\MagpieCodexAutoLogin.exe',
+      CODEX_AUTOLOGIN_PARENT_PID: '-5',
+    }).canSelfUpdate,
+    false,
+  );
+  assert.equal(getSelfUpdateContext({}).canSelfUpdate, false);
+
+  const customUpdatesDir = path.join(tmpDir, 'custom-updates');
+  assert.equal(updatesDirFor({ updatesDir: customUpdatesDir }), customUpdatesDir);
+  assert.equal(updatesDirFor({}), path.join(path.dirname(CONFIG_PATH), 'updates'));
+
+  const writableDir = path.join(tmpDir, 'writable-app');
+  fs.mkdirSync(writableDir, { recursive: true });
+  assert.deepEqual(checkTargetDirWritable(path.join(writableDir, 'MagpieCodexAutoLogin.exe')), { ok: true });
+  assert.equal(fs.readdirSync(writableDir).length, 0);
+  const unwritable = checkTargetDirWritable(path.join(tmpDir, 'does-not-exist-dir', 'MagpieCodexAutoLogin.exe'));
+  assert.equal(unwritable.ok, false);
+  assert.match(unwritable.error, /没有写入权限/);
+});
+
+testAsync('检查更新优先走 Releases 重定向与 expanded_assets 摘要，避开 GitHub API 403 限流', async () => {
   let apiHits = 0;
   let webMode = 'redirect';
+  let apiMode = 'rate-limit';
+  const expectedSha = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const apiSha = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
   const srv = http.createServer((req, res) => {
     if (req.url === '/releases/latest') {
       if (webMode === 'redirect') {
@@ -1056,8 +1211,34 @@ testAsync('检查更新优先走 Releases 重定向，避开 GitHub API 403 限�
       res.end('bad gateway');
       return;
     }
+    if (req.url === '/expanded_assets') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        `<ul><li><a href="/wtiaw/magpie-codex-autologin/releases/download/v1.9.5/MagpieCodexAutoLogin.exe">MagpieCodexAutoLogin.exe</a><clipboard-copy value="sha256:${expectedSha}"></clipboard-copy></li></ul>`,
+      );
+      return;
+    }
     if (req.url === '/api/latest') {
       apiHits += 1;
+      if (apiMode === 'ok') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            tag_name: 'v1.9.7',
+            name: 'v1.9.7',
+            html_url: 'https://github.com/wtiaw/magpie-codex-autologin/releases/tag/v1.9.7',
+            assets: [
+              {
+                name: 'MagpieCodexAutoLogin.exe',
+                browser_download_url:
+                  'https://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.7/MagpieCodexAutoLogin.exe',
+                digest: `sha256:${apiSha}`,
+              },
+            ],
+          }),
+        );
+        return;
+      }
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ message: 'API rate limit exceeded' }));
       return;
@@ -1070,6 +1251,7 @@ testAsync('检查更新优先走 Releases 重定向，避开 GitHub API 403 限�
   const opts = {
     releasesPageUrl: `http://127.0.0.1:${port}/releases/latest`,
     releasesApiUrl: `http://127.0.0.1:${port}/api/latest`,
+    expandedAssetsUrl: `http://127.0.0.1:${port}/expanded_assets`,
   };
   try {
     const r1 = await checkForUpdates({}, '1.9.4', opts);
@@ -1080,13 +1262,18 @@ testAsync('检查更新优先走 Releases 重定向，避开 GitHub API 403 限�
       r1.downloadUrl,
       'https://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.5/MagpieCodexAutoLogin.exe',
     );
+    assert.equal(r1.sha256, expectedSha);
     assert.equal(apiHits, 0);
 
     webMode = 'json';
-    const r2 = await checkForUpdates({}, '1.9.6', opts);
+    const r2 = await checkForUpdates({}, '1.9.6', {
+      ...opts,
+      expandedAssetsUrl: `http://127.0.0.1:${port}/missing_expanded_assets`,
+    });
     assert.equal(r2.ok, true);
     assert.equal(r2.latestVersion, '1.9.6');
     assert.equal(r2.hasUpdate, false);
+    assert.equal(r2.sha256, '');
     assert.equal(apiHits, 0);
 
     webMode = 'fail';
@@ -1095,7 +1282,193 @@ testAsync('检查更新优先走 Releases 重定向，避开 GitHub API 403 限�
     assert.equal(apiHits, 1);
     assert.match(r3.error, /403/);
     assert.match(r3.error, /限流/);
+
+    apiMode = 'ok';
+    const r4 = await checkForUpdates({}, '1.9.4', opts);
+    assert.equal(r4.ok, true);
+    assert.equal(r4.latestVersion, '1.9.7');
+    assert.equal(r4.sha256, apiSha);
+    assert.equal(apiHits, 2);
   } finally {
+    srv.close();
+  }
+});
+
+testAsync('流式下载更新包：跟踪 302 重定向、上报进度并通过 PE 头与 SHA-256 校验', async () => {
+  const payload = Buffer.alloc(64 * 1024, 0x41);
+  payload[0] = 0x4d; // 'M'
+  payload[1] = 0x5a; // 'Z'
+  const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  const nonPePayload = Buffer.alloc(32 * 1024, 0x42);
+  let slowTimer = null;
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/redirect.exe') {
+      res.writeHead(302, { Location: '/real/MagpieCodexAutoLogin.exe' });
+      res.end();
+      return;
+    }
+    if (req.url === '/real/MagpieCodexAutoLogin.exe') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(payload.length),
+      });
+      const half = Math.floor(payload.length / 2);
+      res.write(payload.subarray(0, half));
+      setTimeout(() => res.end(payload.subarray(half)), 25);
+      return;
+    }
+    if (req.url === '/not-pe.exe') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(nonPePayload.length),
+      });
+      res.end(nonPePayload);
+      return;
+    }
+    if (req.url === '/slow.exe') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(10 * 1024 * 1024),
+      });
+      const chunk = Buffer.alloc(16 * 1024, 0x5a);
+      chunk[0] = 0x4d;
+      chunk[1] = 0x5a;
+      res.write(chunk);
+      slowTimer = setInterval(() => {
+        if (!res.destroyed) res.write(chunk);
+      }, 40);
+      res.on('close', () => {
+        if (slowTimer) {
+          clearInterval(slowTimer);
+          slowTimer = null;
+        }
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  const dlDir = path.join(tmpDir, 'update-downloads');
+
+  try {
+    // 1. 302 重定向 + 进度回调 + 完整校验通过
+    const dest1 = path.join(dlDir, 'MagpieCodexAutoLogin-1.9.6.exe');
+    const progressEvents = [];
+    const dl1 = await downloadUpdateFile({
+      url: `http://127.0.0.1:${port}/redirect.exe`,
+      destPath: dest1,
+      onProgress: (p) => progressEvents.push(p),
+    });
+    assert.equal(dl1.partPath, `${dest1}.part`);
+    assert.equal(dl1.bytesDownloaded, payload.length);
+    assert.equal(dl1.totalBytes, payload.length);
+    assert.ok(progressEvents.length >= 2);
+    assert.equal(progressEvents[progressEvents.length - 1].percent, 100);
+    assert.equal(progressEvents[progressEvents.length - 1].bytesDownloaded, payload.length);
+
+    const okVerify = await verifyDownloadedExe(dl1.partPath, {
+      expectedBytes: payload.length,
+      expectedSha256: expectedSha,
+      minBytes: 1024,
+    });
+    assert.equal(okVerify.ok, true);
+    assert.equal(okVerify.size, payload.length);
+    assert.equal(okVerify.sha256, expectedSha);
+
+    // 2. 拒绝 SHA-256 不匹配
+    const badSha = await verifyDownloadedExe(dl1.partPath, {
+      expectedBytes: payload.length,
+      expectedSha256: '0'.repeat(64),
+      minBytes: 1024,
+    });
+    assert.equal(badSha.ok, false);
+    assert.match(badSha.error, /SHA-256/);
+
+    // 3. 拒绝文件大小不匹配 / 过小
+    const badSize = await verifyDownloadedExe(dl1.partPath, {
+      expectedBytes: payload.length + 100,
+      minBytes: 1024,
+    });
+    assert.equal(badSize.ok, false);
+    assert.match(badSize.error, /大小不匹配/);
+
+    const tooSmall = await verifyDownloadedExe(dl1.partPath, { minBytes: payload.length + 1 });
+    assert.equal(tooSmall.ok, false);
+    assert.match(tooSmall.error, /过小/);
+
+    // 4. 拒绝非 PE（缺少 MZ 头）文件
+    const dest2 = path.join(dlDir, 'not-pe.exe');
+    const dl2 = await downloadUpdateFile({
+      url: `http://127.0.0.1:${port}/not-pe.exe`,
+      destPath: dest2,
+    });
+    const badPe = await verifyDownloadedExe(dl2.partPath, {
+      expectedBytes: nonPePayload.length,
+      minBytes: 1024,
+    });
+    assert.equal(badPe.ok, false);
+    assert.match(badPe.error, /MZ/);
+
+    // 5. 支持 AbortController 取消下载并清理 .part 临时文件
+    const dest3 = path.join(dlDir, 'aborted.exe');
+    const ac = new AbortController();
+    let abortErr = null;
+    try {
+      await downloadUpdateFile({
+        url: `http://127.0.0.1:${port}/slow.exe`,
+        destPath: dest3,
+        signal: ac.signal,
+        onProgress: (p) => {
+          if (p.bytesDownloaded > 0 && !ac.signal.aborted) {
+            ac.abort();
+          }
+        },
+      });
+    } catch (e) {
+      abortErr = e;
+    }
+    assert.ok(abortErr, '取消下载应抛出 AbortError');
+    assert.equal(abortErr.name, 'AbortError');
+    assert.equal(fs.existsSync(`${dest3}.part`), false, '取消后应清理 .part 临时文件');
+
+    // 6. 支持通过 HTTP 代理绝对路径形式转发下载
+    let proxiedUrl = '';
+    const proxySrv = http.createServer((req, res) => {
+      proxiedUrl = req.url;
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(payload.length),
+      });
+      res.end(payload);
+    });
+    await new Promise((resolve) => proxySrv.listen(0, '127.0.0.1', resolve));
+    const proxyPort = proxySrv.address().port;
+    try {
+      const dest4 = path.join(dlDir, 'proxied.exe');
+      const targetUrl = `http://example.invalid/downloads/MagpieCodexAutoLogin.exe`;
+      const dl4 = await downloadUpdateFile({
+        url: targetUrl,
+        destPath: dest4,
+        proxy: `http://127.0.0.1:${proxyPort}`,
+      });
+      assert.equal(proxiedUrl, targetUrl);
+      assert.equal(dl4.bytesDownloaded, payload.length);
+      const proxiedVerify = await verifyDownloadedExe(dl4.partPath, {
+        expectedBytes: payload.length,
+        expectedSha256: expectedSha,
+        minBytes: 1024,
+      });
+      assert.equal(proxiedVerify.ok, true);
+    } finally {
+      proxySrv.close();
+    }
+  } finally {
+    if (slowTimer) clearInterval(slowTimer);
     srv.close();
   }
 });

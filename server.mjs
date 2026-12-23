@@ -47,7 +47,18 @@ import {
 } from './src/mailboxes.mjs';
 import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode } from './src/outlook.mjs';
 import { getImapFingerprint, pollImapCode } from './src/imap.mjs';
-import { getAppVersion, checkForUpdates } from './src/update.mjs';
+import {
+  UPDATE_EXIT_CODE,
+  getAppVersion,
+  checkForUpdates,
+  getSelfUpdateContext,
+  isTrustedDownloadUrl,
+  updatesDirFor,
+  checkTargetDirWritable,
+  downloadUpdateFile,
+  verifyDownloadedExe,
+  launchSelfUpdater,
+} from './src/update.mjs';
 
 const cliArgs = process.argv.slice(2);
 const noOpen = cliArgs.includes('--no-open') || process.env.NO_OPEN === '1';
@@ -87,11 +98,33 @@ const state = {
   rebindBusy: false,
   rebindProgress: null,
   updateChecking: false,
+  update: {
+    phase: 'idle', // 'idle' | 'downloading' | 'verifying' | 'installing' | 'error'
+    latestVersion: '',
+    releaseName: '',
+    releaseUrl: '',
+    downloadUrl: '',
+    sha256: '',
+    hasUpdate: false,
+    bytesDownloaded: 0,
+    totalBytes: 0,
+    percent: 0,
+    speedBps: 0,
+    message: '',
+    error: '',
+  },
   actualPort: cfg.port,
   autoCheck: { running: false, lastCheckAt: 0, lastResult: '', nextCheckAt: 0 },
 };
 
 let autoCheckTimer = null;
+let updateAbortController = null;
+let updateRunId = 0;
+let activeHttpServer = null;
+
+function isUpdateActive() {
+  return ['downloading', 'verifying', 'installing'].includes(state.update.phase);
+}
 
 function addLog(text, level = 'info') {
   const line = { time: Date.now(), level, text: String(text) };
@@ -271,6 +304,11 @@ function collectState() {
       nextCheckAt: cfg.autoCheckEnabled ? state.autoCheck.nextCheckAt : 0,
       skippedCount,
     },
+    update: {
+      ...state.update,
+      canSelfUpdate: getSelfUpdateContext().canSelfUpdate,
+      checking: state.updateChecking,
+    },
   };
 }
 
@@ -387,7 +425,16 @@ function scheduleAutoCheck() {
 }
 
 function autoCheckBusy() {
-  return state.autoCheck.running || state.job.running || state.starting || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy || state.refreshPromise;
+  return (
+    state.autoCheck.running ||
+    state.job.running ||
+    state.starting ||
+    state.rebindBusy ||
+    state.mailVerifyBusy ||
+    state.concurrencyBusy ||
+    state.refreshPromise ||
+    isUpdateActive()
+  );
 }
 
 async function runScheduledAutoCheck({ trigger = 'timer' } = {}) {
@@ -471,6 +518,9 @@ async function runScheduledAutoCheck({ trigger = 'timer' } = {}) {
 }
 
 async function startExpiredJob() {
+  if (isUpdateActive()) {
+    return { error: '正在下载或安装更新，请稍后再试', status: 409 };
+  }
   if (state.autoCheck.running || state.job.running || state.starting || state.concurrencyBusy || state.rebindBusy || state.mailVerifyBusy) {
     return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '当前已有任务在进行中，请稍后再试', status: 409 };
   }
@@ -517,6 +567,9 @@ async function startExpiredJob() {
 }
 
 async function startSingleJob(email) {
+  if (isUpdateActive()) {
+    return { error: '正在下载或安装更新，请稍后再试', status: 409 };
+  }
   if (state.autoCheck.running || state.job.running || state.starting || state.concurrencyBusy || state.rebindBusy || state.mailVerifyBusy) {
     return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '当前已有任务在进行中，请稍后再试', status: 409 };
   }
@@ -616,8 +669,15 @@ function sendJson(res, status, data) {
 }
 
 async function handleAccountConcurrency(req, res) {
-  const isBusy = () => state.autoCheck.running || state.job.running || state.starting || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy;
-  const busyError = { error: '当前已有任务在进行中，请稍后再设置并发上限' };
+  const isBusy = () =>
+    state.autoCheck.running ||
+    state.job.running ||
+    state.starting ||
+    state.rebindBusy ||
+    state.mailVerifyBusy ||
+    state.concurrencyBusy ||
+    isUpdateActive();
+  const busyError = { error: isUpdateActive() ? '正在下载或安装更新，请稍后再设置并发上限' : '当前已有任务在进行中，请稍后再设置并发上限' };
   if (isBusy()) return sendJson(res, 409, busyError);
   const body = (await readBody(req)) ?? {};
   if (isBusy()) return sendJson(res, 409, busyError);
@@ -712,8 +772,8 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
-      if (state.autoCheck.running || state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请稍后再检测' });
+      if (state.autoCheck.running || state.job.running || isUpdateActive()) {
+        sendJson(res, 409, { error: isUpdateActive() ? '正在下载或安装更新，请稍后再检测' : '登录任务进行中，请稍后再检测' });
         return;
       }
       await refreshStatus();
@@ -760,8 +820,10 @@ async function handleRequest(req, res) {
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts') {
       const body = await readBody(req);
-      if (state.autoCheck.running || state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再修改账号' });
+      if (state.autoCheck.running || state.job.running || isUpdateActive()) {
+        sendJson(res, 409, {
+          error: isUpdateActive() ? '正在下载或安装更新，请稍后再修改账号' : '登录任务进行中，请先等待完成或取消后再修改账号',
+        });
         return;
       }
       const mode = body.mode === 'update' ? 'update' : 'add';
@@ -798,8 +860,10 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/mailboxes/import') {
-      if (state.autoCheck.running || state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请先等待完成后再导入邮箱库' });
+      if (state.autoCheck.running || state.job.running || isUpdateActive()) {
+        sendJson(res, 409, {
+          error: isUpdateActive() ? '正在下载或安装更新，请稍后再导入邮箱库' : '登录任务进行中，请先等待完成后再导入邮箱库',
+        });
         return;
       }
       const body = await readBody(req);
@@ -814,8 +878,8 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/mailboxes/verify') {
-      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy) {
-        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再验证邮箱' });
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy || isUpdateActive()) {
+        sendJson(res, 409, { error: isUpdateActive() ? '正在下载或安装更新，请稍后再验证邮箱' : '当前已有任务在进行中，请稍后再验证邮箱' });
         return;
       }
       if (state.mailVerifyBusy) {
@@ -857,8 +921,10 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/mailboxes/delete') {
-      if (state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请先等待完成后再修改邮箱库' });
+      if (state.job.running || isUpdateActive()) {
+        sendJson(res, 409, {
+          error: isUpdateActive() ? '正在下载或安装更新，请稍后再修改邮箱库' : '登录任务进行中，请先等待完成后再修改邮箱库',
+        });
         return;
       }
       const body = await readBody(req);
@@ -885,8 +951,10 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/begin') {
-      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy) {
-        sendJson(res, 409, { error: '当前已有任务在进行中，请先等待完成后再换绑邮箱' });
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy || isUpdateActive()) {
+        sendJson(res, 409, {
+          error: isUpdateActive() ? '正在下载或安装更新，请稍后再换绑邮箱' : '当前已有任务在进行中，请先等待完成后再换绑邮箱',
+        });
         return;
       }
       const body = await readBody(req);
@@ -1048,8 +1116,8 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/verify-mailbox') {
-      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy) {
-        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再验证邮箱' });
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy || isUpdateActive()) {
+        sendJson(res, 409, { error: isUpdateActive() ? '正在下载或安装更新，请稍后再验证邮箱' : '当前已有任务在进行中，请稍后再验证邮箱' });
         return;
       }
       if (state.mailVerifyBusy) {
@@ -1092,8 +1160,8 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/verify') {
-      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.mailVerifyBusy) {
-        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再确认换绑' });
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.mailVerifyBusy || isUpdateActive()) {
+        sendJson(res, 409, { error: isUpdateActive() ? '正在下载或安装更新，请稍后再确认换绑' : '当前已有任务在进行中，请稍后再确认换绑' });
         return;
       }
       const body = await readBody(req);
@@ -1153,8 +1221,10 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/import') {
-      if (state.autoCheck.running || state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再导入账号' });
+      if (state.autoCheck.running || state.job.running || isUpdateActive()) {
+        sendJson(res, 409, {
+          error: isUpdateActive() ? '正在下载或安装更新，请稍后再导入账号' : '登录任务进行中，请先等待完成或取消后再导入账号',
+        });
         return;
       }
       const body = await readBody(req);
@@ -1170,8 +1240,10 @@ async function handleRequest(req, res) {
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/delete') {
       const body = await readBody(req);
-      if (state.autoCheck.running || state.job.running) {
-        sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再修改账号' });
+      if (state.autoCheck.running || state.job.running || isUpdateActive()) {
+        sendJson(res, 409, {
+          error: isUpdateActive() ? '正在下载或安装更新，请稍后再修改账号' : '登录任务进行中，请先等待完成或取消后再修改账号',
+        });
         return;
       }
       const result = removeAccount(cfg, body.email);
@@ -1188,8 +1260,8 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/auto-check/run') {
-      if (state.autoCheck.running || state.job.running || state.starting || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy || state.refreshPromise) {
-        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再试' });
+      if (autoCheckBusy()) {
+        sendJson(res, 409, { error: isUpdateActive() ? '正在下载或安装更新，请稍后再试' : '当前已有任务在进行中，请稍后再试' });
         return;
       }
       runScheduledAutoCheck({ trigger: 'manual' }).catch((e) => addLog('手动触发定时检测异常: ' + (e.message || e), 'error'));
@@ -1237,19 +1309,327 @@ async function handleRequest(req, res) {
         sendJson(res, 409, { ok: false, error: '正在检查更新，请稍候' });
         return;
       }
+      if (isUpdateActive()) {
+        sendJson(res, 409, { ok: false, error: '正在下载或安装更新，请稍候' });
+        return;
+      }
       state.updateChecking = true;
       try {
         const result = await checkForUpdates(cfg);
         if (!result.ok) {
           addLog(result.error || '检查更新失败', 'warn');
-        } else if (result.hasUpdate) {
-          addLog(`发现新版本 v${result.latestVersion}（当前 v${result.currentVersion}）`, 'success');
         } else {
-          addLog(`已是最新版本 v${result.currentVersion}`, 'info');
+          state.update.latestVersion = result.latestVersion || '';
+          state.update.releaseName = result.releaseName || '';
+          state.update.releaseUrl = result.releaseUrl || '';
+          state.update.downloadUrl = result.downloadUrl || '';
+          state.update.sha256 = result.sha256 || '';
+          state.update.hasUpdate = Boolean(result.hasUpdate);
+          if (result.hasUpdate) {
+            addLog(`发现新版本 v${result.latestVersion}（当前 v${result.currentVersion}）`, 'success');
+          } else {
+            addLog(`已是最新版本 v${result.currentVersion}`, 'info');
+          }
         }
-        sendJson(res, 200, result);
+        state.updateChecking = false;
+        sendJson(res, 200, {
+          ...result,
+          canSelfUpdate: getSelfUpdateContext().canSelfUpdate,
+          state: collectState(),
+        });
       } finally {
         state.updateChecking = false;
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/update/install') {
+      const ctx = getSelfUpdateContext();
+      if (!ctx.canSelfUpdate) {
+        sendJson(res, 400, { error: '当前以开发模式运行，无法自动替换程序；请点击「下载新版本」手动更新' });
+        return;
+      }
+      if (isUpdateActive() || state.updateChecking) {
+        sendJson(res, 409, { error: state.updateChecking ? '正在检查更新，请稍候' : '正在下载或安装更新，请稍候' });
+        return;
+      }
+      const otherBusy = () =>
+        state.autoCheck.running ||
+        state.job.running ||
+        state.starting ||
+        state.rebindBusy ||
+        state.mailVerifyBusy ||
+        state.concurrencyBusy ||
+        state.refreshPromise;
+      if (otherBusy()) {
+        sendJson(res, 409, { error: '当前有登录或账号任务正在进行中，请等待完成或取消后再更新' });
+        return;
+      }
+
+      const body = (await readBody(req)) ?? {};
+      if (isUpdateActive() || state.updateChecking) {
+        sendJson(res, 409, { error: state.updateChecking ? '正在检查更新，请稍候' : '正在下载或安装更新，请稍候' });
+        return;
+      }
+      if (otherBusy()) {
+        sendJson(res, 409, { error: '当前有登录或账号任务正在进行中，请等待完成或取消后再更新' });
+        return;
+      }
+
+      let downloadUrl = '';
+      let latestVersion = '';
+      let sha256 = '';
+      const bodyUrl = typeof body.downloadUrl === 'string' ? body.downloadUrl.trim() : '';
+
+      if (bodyUrl) {
+        if (!isTrustedDownloadUrl(bodyUrl)) {
+          sendJson(res, 400, { error: '更新下载地址不受信任，已拒绝下载' });
+          return;
+        }
+        downloadUrl = bodyUrl;
+        latestVersion = String(body.latestVersion || state.update.latestVersion || '').trim();
+        sha256 = String(
+          body.sha256 || (bodyUrl === state.update.downloadUrl ? state.update.sha256 : '') || '',
+        ).trim();
+      } else if (state.update.hasUpdate && state.update.downloadUrl && state.update.latestVersion) {
+        downloadUrl = state.update.downloadUrl;
+        latestVersion = state.update.latestVersion;
+        sha256 = state.update.sha256 || '';
+      } else {
+        if (state.updateChecking) {
+          sendJson(res, 409, { error: '正在检查更新，请稍候' });
+          return;
+        }
+        state.updateChecking = true;
+        let checked;
+        try {
+          checked = await checkForUpdates(cfg);
+          if (checked.ok) {
+            state.update.latestVersion = checked.latestVersion || '';
+            state.update.releaseName = checked.releaseName || '';
+            state.update.releaseUrl = checked.releaseUrl || '';
+            state.update.downloadUrl = checked.downloadUrl || '';
+            state.update.sha256 = checked.sha256 || '';
+            state.update.hasUpdate = Boolean(checked.hasUpdate);
+          }
+        } finally {
+          state.updateChecking = false;
+        }
+        if (isUpdateActive()) {
+          sendJson(res, 409, { error: '正在下载或安装更新，请稍候' });
+          return;
+        }
+        if (otherBusy()) {
+          sendJson(res, 409, { error: '当前有登录或账号任务正在进行中，请等待完成或取消后再更新' });
+          return;
+        }
+        if (!checked.ok) {
+          sendJson(res, 400, { error: checked.error || '检查更新失败' });
+          return;
+        }
+        if (!checked.hasUpdate || !checked.downloadUrl) {
+          sendJson(res, 400, { error: '当前没有可安装的新版本，请先点击「检查更新」' });
+          return;
+        }
+        downloadUrl = checked.downloadUrl;
+        latestVersion = checked.latestVersion || '';
+        sha256 = checked.sha256 || '';
+      }
+
+      if (!downloadUrl) {
+        sendJson(res, 400, { error: '当前没有可安装的新版本，请先点击「检查更新」' });
+        return;
+      }
+      if (!isTrustedDownloadUrl(downloadUrl)) {
+        sendJson(res, 400, { error: '更新下载地址不受信任，已拒绝下载' });
+        return;
+      }
+
+      const writable = checkTargetDirWritable(ctx.appExe);
+      if (!writable.ok) {
+        sendJson(res, 400, { error: writable.error });
+        return;
+      }
+
+      const runId = ++updateRunId;
+      const controller = new AbortController();
+      updateAbortController = controller;
+      state.update = {
+        ...state.update,
+        latestVersion: latestVersion || state.update.latestVersion,
+        downloadUrl,
+        sha256,
+        hasUpdate: true,
+        phase: 'downloading',
+        bytesDownloaded: 0,
+        totalBytes: 0,
+        percent: 0,
+        speedBps: 0,
+        message: '正在下载新版本…',
+        error: '',
+      };
+      addLog(`开始下载新版本${latestVersion ? ` v${latestVersion}` : ''}…`, 'info');
+      sendJson(res, 200, { ok: true, started: true, state: collectState() });
+
+      (async () => {
+        let partPath = '';
+        try {
+          const safeVersion =
+            String(latestVersion || 'latest')
+              .trim()
+              .replace(/^v/i, '')
+              .replace(/[^0-9A-Za-z._-]/g, '_') || 'latest';
+          const destPath = path.join(updatesDirFor(cfg), `MagpieCodexAutoLogin-${safeVersion}.exe`);
+          const dl = await downloadUpdateFile({
+            url: downloadUrl,
+            destPath,
+            proxy: cfg.proxy,
+            signal: controller.signal,
+            validateRedirect: (nextUrl) => isTrustedDownloadUrl(nextUrl, undefined, { allowRedirectHost: true }),
+            onProgress: ({ bytesDownloaded, totalBytes, percent, speedBps }) => {
+              if (runId !== updateRunId || state.update.phase !== 'downloading') return;
+              state.update.bytesDownloaded = bytesDownloaded;
+              state.update.totalBytes = totalBytes;
+              state.update.percent = percent;
+              state.update.speedBps = speedBps;
+            },
+          });
+          partPath = dl.partPath;
+          if (controller.signal.aborted || runId !== updateRunId) {
+            try {
+              if (partPath && fs.existsSync(partPath)) fs.unlinkSync(partPath);
+            } catch {
+              // ignore
+            }
+            const err = new Error('下载已取消');
+            err.name = 'AbortError';
+            throw err;
+          }
+
+          state.update.phase = 'verifying';
+          state.update.bytesDownloaded = dl.bytesDownloaded;
+          state.update.totalBytes = dl.totalBytes || dl.bytesDownloaded;
+          state.update.percent = 100;
+          state.update.speedBps = 0;
+          state.update.message = '正在校验安装包完整性…';
+          addLog('安装包下载完成，正在校验完整性…', 'info');
+
+          const verified = await verifyDownloadedExe(partPath, {
+            expectedBytes: dl.totalBytes,
+            expectedSha256: sha256,
+            requireSha256: true,
+          });
+          if (runId !== updateRunId) return;
+          if (!verified.ok) {
+            try {
+              if (partPath && fs.existsSync(partPath)) fs.unlinkSync(partPath);
+            } catch {
+              // ignore
+            }
+            state.update.phase = 'error';
+            state.update.error = verified.error;
+            state.update.message = verified.error;
+            addLog(`更新校验失败: ${verified.error}`, 'error');
+            return;
+          }
+
+          if (fs.existsSync(destPath)) {
+            try {
+              fs.unlinkSync(destPath);
+            } catch {
+              // ignore
+            }
+          }
+          fs.renameSync(partPath, destPath);
+          partPath = '';
+
+          state.update.phase = 'installing';
+          state.update.percent = 100;
+          state.update.message = '下载校验完成，正在替换并重启程序…';
+
+          const updaterChild = launchSelfUpdater({
+            downloadedExe: destPath,
+            targetExe: ctx.appExe,
+            parentPid: ctx.parentPid,
+          });
+          let exitTimer = null;
+          if (updaterChild && typeof updaterChild.on === 'function') {
+            updaterChild.on('error', (err) => {
+              if (exitTimer) {
+                clearTimeout(exitTimer);
+                exitTimer = null;
+              }
+              if (runId !== updateRunId) return;
+              const msg = `启动更新程序失败: ${(err && err.message) || err}`;
+              state.update.phase = 'error';
+              state.update.error = msg;
+              state.update.message = msg;
+              addLog(msg, 'error');
+            });
+          }
+          addLog(`已启动新版更新程序（v${latestVersion || safeVersion}），即将自动关闭并重启…`, 'success');
+
+          exitTimer = setTimeout(() => {
+            stopAutoCheckTimer();
+            try {
+              if (activeHttpServer) {
+                activeHttpServer.close(() => process.exit(UPDATE_EXIT_CODE));
+              } else {
+                process.exit(UPDATE_EXIT_CODE);
+              }
+            } catch {
+              process.exit(UPDATE_EXIT_CODE);
+            }
+            setTimeout(() => process.exit(UPDATE_EXIT_CODE), 1500).unref();
+          }, 450);
+        } catch (e) {
+          if (partPath) {
+            try {
+              if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+            } catch {
+              // ignore
+            }
+          }
+          if (runId !== updateRunId) return;
+          if (e && e.name === 'AbortError') {
+            state.update.phase = 'idle';
+            state.update.bytesDownloaded = 0;
+            state.update.totalBytes = 0;
+            state.update.percent = 0;
+            state.update.speedBps = 0;
+            state.update.message = '';
+            state.update.error = '';
+            addLog('已取消下载更新', 'info');
+          } else {
+            const msg = String((e && e.message) || e || '更新失败');
+            state.update.phase = 'error';
+            state.update.speedBps = 0;
+            state.update.error = msg;
+            state.update.message = msg;
+            addLog(`下载或安装更新失败: ${msg}`, 'error');
+          }
+        } finally {
+          if (updateAbortController === controller) {
+            updateAbortController = null;
+          }
+        }
+      })();
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/update/cancel') {
+      if (state.update.phase === 'downloading' && updateAbortController) {
+        const controller = updateAbortController;
+        updateAbortController = null;
+        state.update.phase = 'idle';
+        state.update.bytesDownloaded = 0;
+        state.update.totalBytes = 0;
+        state.update.percent = 0;
+        state.update.speedBps = 0;
+        state.update.message = '';
+        state.update.error = '';
+        controller.abort();
+        sendJson(res, 200, { ok: true, cancelled: true, state: collectState() });
+      } else {
+        sendJson(res, 200, { ok: false, message: '当前没有正在下载的更新', state: collectState() });
       }
       return;
     }
@@ -1335,6 +1715,7 @@ async function main() {
     }
   }
   if (!server) throw lastErr || new Error('无法启动 GUI 服务');
+  activeHttpServer = server;
 
   state.actualPort = port;
   isServerMode = true;
@@ -1368,6 +1749,11 @@ async function main() {
 
   const shutdown = async () => {
     stopAutoCheckTimer();
+    try {
+      if (updateAbortController) updateAbortController.abort();
+    } catch {
+      // ignore
+    }
     try {
       if (state.runner) await state.runner.cancel().catch(() => {});
     } catch {

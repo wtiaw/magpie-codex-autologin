@@ -25,6 +25,25 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
+        _backend.UpdateExitRequested += () =>
+        {
+            if (IsDisposed || _closing) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || _closing) return;
+                    _closing = true;
+                    _backend.Stop();
+                    Close();
+                });
+            }
+            catch
+            {
+                // ignore
+            }
+        };
+
         var dark = IsDarkTheme();
         var bg = dark ? Color.FromArgb(15, 19, 27) : Color.FromArgb(244, 245, 249);
         var titleColor = dark ? Color.FromArgb(237, 241, 248) : Color.FromArgb(27, 34, 51);

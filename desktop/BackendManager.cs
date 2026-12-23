@@ -12,6 +12,8 @@ public sealed class BackendManager : IDisposable
     private const string PayloadResourceName = "payload.zip";
     private static readonly Regex UrlRegex = new(@"http://127\.0\.0\.1:\d+", RegexOptions.Compiled);
 
+    public const int UpdateExitCode = 42;
+
     public string DataDir { get; }
     public string PayloadDir { get; }
     public string AppDir { get; }
@@ -22,6 +24,8 @@ public sealed class BackendManager : IDisposable
     private readonly StringBuilder _recent = new();
     private Process? _process;
     private volatile bool _stopping;
+
+    public event Action? UpdateExitRequested;
 
     public BackendManager()
     {
@@ -147,6 +151,7 @@ public sealed class BackendManager : IDisposable
         var exePath = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(exePath))
         {
+            psi.Environment["CODEX_AUTOLOGIN_APP_EXE"] = exePath;
             psi.Environment["CODEX_AUTOLOGIN_NOOP_BROWSER"] = exePath;
         }
 
@@ -176,7 +181,23 @@ public sealed class BackendManager : IDisposable
         };
         process.Exited += (_, _) =>
         {
-            if (!_stopping)
+            var exitCode = -1;
+            try
+            {
+                exitCode = process.ExitCode;
+            }
+            catch
+            {
+                // ignore
+            }
+
+            if (!_stopping && exitCode == UpdateExitCode)
+            {
+                _stopping = true;
+                Log("收到自动更新重启指令，正在关闭主窗口以完成替换…");
+                UpdateExitRequested?.Invoke();
+            }
+            else if (!_stopping)
             {
                 tcs.TrySetException(new InvalidOperationException("本地服务意外退出。\n" + SnapshotOutput()));
             }

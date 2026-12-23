@@ -10,6 +10,11 @@
   let concurrencyModalToken = 0;
   let concurrencySaving = false;
   let stateEpoch = 0;
+  let updateDismissedVersion = '';
+  let updateDismissedErrorKey = '';
+  let updateCheckPending = false;
+  let updateInstallPending = false;
+  let updateCancelPending = false;
   let rebindContext = { email: '', newEmail: '' };
   const REBIND_STEPS = ['verify-mailbox', 'send-code', 'read-code', 'confirm'];
   let rebindWatchTimer = null;
@@ -48,6 +53,34 @@
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function fmtBytes(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num) || num <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let idx = 0;
+    let val = num;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx += 1;
+    }
+    if (idx === 0) return `${Math.round(val)} B`;
+    return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+  }
+
+  function isUpdateActive(update) {
+    return Boolean(update && ['downloading', 'verifying', 'installing'].includes(update.phase));
+  }
+
+  function isUiBusy(st) {
+    if (!st) return false;
+    return Boolean(
+      (st.job && st.job.running) ||
+        (st.job && st.job.starting) ||
+        (st.autoCheck && st.autoCheck.running) ||
+        isUpdateActive(st.update),
+    );
   }
 
   function windowName(name) {
@@ -446,7 +479,10 @@
       }
     }
 
-    const busy = Boolean(job.running) || Boolean(job.starting) || autoCheckRunning;
+    const update = data.update || {};
+    const updateActive = isUpdateActive(update);
+    const busy = isUiBusy(data);
+    renderUpdateNotice(update, busy);
     const conc = data.concurrency || {};
     const inMagpieAccounts = accounts.filter((a) => a.inMagpie);
     const concTotal = typeof conc.total === 'number' ? conc.total : inMagpieAccounts.length;
@@ -515,6 +551,9 @@
     $('btnAddMailbox').disabled = busy;
     $('btnImportAccounts').disabled = busy;
     $('btnExportAccounts').disabled = busy;
+    if ($('btnCheckUpdate')) {
+      $('btnCheckUpdate').disabled = updateActive || updateCheckPending || Boolean(update.checking);
+    }
 
     $('footMeta').textContent = [
       data.settings && data.settings.magpieExe ? `magpie: ${data.settings.magpieExe}` : '',
@@ -537,10 +576,24 @@
       }
     } catch {
       const el = $('magpieStatus');
-      el.className = 'pill pill-bad';
-      el.textContent = 'GUI 服务连接中断';
+      if (data && data.update && data.update.phase === 'installing') {
+        el.className = 'pill pill-blue';
+        el.textContent = '正在重启更新…';
+      } else {
+        el.className = 'pill pill-bad';
+        el.textContent = 'GUI 服务连接中断';
+      }
     } finally {
-      const fast = data && ((data.job && data.job.running) || (data.autoCheck && data.autoCheck.running) || data.rebindBusy || data.mailVerifyBusy || (data.concurrency && data.concurrency.busy));
+      const updateActive = isUpdateActive(data && data.update);
+      const fast = Boolean(
+        updateActive ||
+          (data &&
+            ((data.job && data.job.running) ||
+              (data.autoCheck && data.autoCheck.running) ||
+              data.rebindBusy ||
+              data.mailVerifyBusy ||
+              (data.concurrency && data.concurrency.busy))),
+      );
       pollTimer = setTimeout(poll, fast ? 400 : 1100);
     }
   }
@@ -566,9 +619,7 @@
     } finally {
       btn.classList.remove('loading');
       btn.innerHTML = old;
-      btn.disabled = Boolean(
-        data && ((data.job && data.job.running) || (data.job && data.job.starting) || (data.autoCheck && data.autoCheck.running)),
-      );
+      btn.disabled = isUiBusy(data);
     }
   }
 
@@ -1298,41 +1349,242 @@
     }
   }
 
-  function showUpdateNotice(res) {
+  function renderUpdateNotice(update, busy) {
     const el = $('updateNotice');
-    const download = res.downloadUrl || res.releaseUrl;
-    el.innerHTML = `<div><strong>发现新版本 v${escapeHtml(res.latestVersion)}</strong>（当前 v${escapeHtml(res.currentVersion)}）</div>
-      <div class="update-actions">
-        <a class="btn btn-primary btn-sm" href="${escapeHtml(download)}" target="_blank" rel="noopener">下载新版本</a>
-        <a class="btn btn-secondary btn-sm" href="${escapeHtml(res.releaseUrl)}" target="_blank" rel="noopener">查看发布页</a>
-        <button type="button" class="btn btn-ghost btn-sm" id="btnDismissUpdate">知道了</button>
-      </div>`;
-    el.classList.remove('hidden');
-    const dismiss = $('btnDismissUpdate');
-    if (dismiss) dismiss.addEventListener('click', () => el.classList.add('hidden'));
+    if (!el) return;
+    const u = update || {};
+    const phase = u.phase || 'idle';
+    if (phase !== 'error') {
+      updateDismissedErrorKey = '';
+    }
+
+    const setNotice = (cls, html, nextPhase) => {
+      if (el.className !== cls) el.className = cls;
+      el.dataset.updatePhase = nextPhase;
+      setHtmlIfChanged(el, html);
+    };
+
+    if (phase === 'downloading') {
+      const bytesDownloaded = Math.max(0, Number(u.bytesDownloaded) || 0);
+      const totalBytes = Math.max(0, Number(u.totalBytes) || 0);
+      const rawPercent = Number(u.percent);
+      const pct = Number.isFinite(rawPercent)
+        ? Math.max(0, Math.min(100, Math.round(rawPercent)))
+        : totalBytes > 0
+          ? Math.max(0, Math.min(100, Math.round((bytesDownloaded / totalBytes) * 100)))
+          : 0;
+      const speedBps = Math.max(0, Number(u.speedBps) || 0);
+      const speedPart = speedBps > 0 ? ` · ${fmtBytes(speedBps)}/s` : '';
+      const metaText =
+        totalBytes > 0
+          ? `${fmtBytes(bytesDownloaded)} / ${fmtBytes(totalBytes)} (${pct}%)${speedPart}`
+          : `${fmtBytes(bytesDownloaded)}${speedPart}`;
+      const verText = u.latestVersion ? `v${u.latestVersion}` : '新版本';
+      const titleText = `正在下载新版本 ${verText}…`;
+
+      const existingBar = el.dataset.updatePhase === 'downloading' ? el.querySelector('.update-progress-bar') : null;
+      const existingFill = existingBar ? existingBar.querySelector('.update-progress-fill') : null;
+      const existingMeta = el.dataset.updatePhase === 'downloading' ? el.querySelector('.update-progress-meta') : null;
+      const existingTitle = el.dataset.updatePhase === 'downloading' ? el.querySelector('.update-notice-title strong') : null;
+      const existingCancel = el.dataset.updatePhase === 'downloading' ? el.querySelector('[data-update-cancel]') : null;
+
+      if (existingBar && existingFill && existingMeta && existingTitle && existingCancel) {
+        if (el.className !== 'update-notice downloading') el.className = 'update-notice downloading';
+        if (existingTitle.textContent !== titleText) existingTitle.textContent = titleText;
+        existingBar.setAttribute('aria-valuenow', String(pct));
+        existingFill.style.width = `${pct}%`;
+        if (existingMeta.textContent !== metaText) existingMeta.textContent = metaText;
+        existingCancel.disabled = updateCancelPending;
+        el._lastHtml = '';
+        return;
+      }
+
+      setNotice(
+        'update-notice downloading',
+        `<div class="update-notice-main">
+          <div class="update-notice-title"><strong>${escapeHtml(titleText)}</strong></div>
+          <div class="update-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+            <div class="update-progress-fill" style="width:${pct}%"></div>
+          </div>
+          <div class="update-progress-meta">${escapeHtml(metaText)}</div>
+        </div>
+        <div class="update-actions">
+          <button type="button" class="btn btn-danger btn-sm" data-update-cancel ${updateCancelPending ? 'disabled' : ''}>取消下载</button>
+        </div>`,
+        'downloading',
+      );
+      return;
+    }
+
+    if (phase === 'verifying') {
+      const verText = u.latestVersion ? `v${escapeHtml(u.latestVersion)}` : '新版本';
+      setNotice(
+        'update-notice downloading',
+        `<div class="update-notice-main">
+          <div class="update-notice-title"><span class="update-spinner" aria-hidden="true"></span><strong>正在校验新版本 ${verText} 安装包完整性…</strong></div>
+          <div class="update-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+            <div class="update-progress-fill" style="width:100%"></div>
+          </div>
+          <div class="update-progress-meta">正在校验文件头与 SHA-256…</div>
+        </div>`,
+        'verifying',
+      );
+      return;
+    }
+
+    if (phase === 'installing') {
+      const verText = u.latestVersion ? `v${escapeHtml(u.latestVersion)}` : '新版本';
+      setNotice(
+        'update-notice downloading',
+        `<div class="update-notice-main">
+          <div class="update-notice-title"><span class="update-spinner" aria-hidden="true"></span><strong>下载校验完成，正在安装 ${verText} 并自动重启…</strong></div>
+          <div class="update-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+            <div class="update-progress-fill" style="width:100%"></div>
+          </div>
+          <div class="update-progress-meta">窗口即将自动关闭并重新打开新版程序，请稍候…</div>
+        </div>`,
+        'installing',
+      );
+      return;
+    }
+
+    if (phase === 'error') {
+      const errorText = u.error || u.message || '未知错误';
+      const errorKey = `${u.latestVersion || ''}:${errorText}`;
+      if (updateDismissedErrorKey && updateDismissedErrorKey === errorKey) {
+        setNotice('update-notice hidden', '', 'hidden');
+        return;
+      }
+      const manualUrl = u.downloadUrl || u.releaseUrl;
+      const canRetry = Boolean(u.canSelfUpdate && u.hasUpdate);
+      setNotice(
+        'update-notice error',
+        `<div class="update-notice-main">
+          <div class="update-notice-title"><strong>更新安装失败</strong></div>
+          <div class="update-notice-error-text">${escapeHtml(errorText)}</div>
+        </div>
+        <div class="update-actions">
+          ${canRetry ? `<button type="button" class="btn btn-primary btn-sm" data-update-install ${busy || updateInstallPending ? 'disabled' : ''}>重试安装</button>` : ''}
+          ${manualUrl ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(manualUrl)}" target="_blank" rel="noopener">手动下载</a>` : ''}
+          <button type="button" class="btn btn-ghost btn-sm" data-update-dismiss>关闭提示</button>
+        </div>`,
+        'error',
+      );
+      return;
+    }
+
+    if (phase === 'idle' && u.hasUpdate && u.latestVersion && updateDismissedVersion !== u.latestVersion) {
+      const curVer = data && data.version ? `（当前 v${escapeHtml(data.version)}）` : '';
+      const selfHint = u.canSelfUpdate ? '<span class="update-notice-hint"> · 点击立即更新将自动下载、校验并重启程序</span>' : '';
+      const manualUrl = u.downloadUrl || u.releaseUrl;
+      const actionsHtml = u.canSelfUpdate
+        ? `<button type="button" class="btn btn-primary btn-sm" data-update-install ${busy || updateInstallPending ? 'disabled' : ''}>立即下载并安装</button>
+           ${u.releaseUrl ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(u.releaseUrl)}" target="_blank" rel="noopener">查看发布页</a>` : ''}`
+        : `${manualUrl ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(manualUrl)}" target="_blank" rel="noopener">下载新版本</a>` : ''}
+           ${u.releaseUrl ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(u.releaseUrl)}" target="_blank" rel="noopener">查看发布页</a>` : ''}`;
+      setNotice(
+        'update-notice',
+        `<div class="update-notice-main">
+          <div class="update-notice-title"><strong>发现新版本 v${escapeHtml(u.latestVersion)}</strong>${curVer}${selfHint}</div>
+        </div>
+        <div class="update-actions">
+          ${actionsHtml}
+          <button type="button" class="btn btn-ghost btn-sm" data-update-dismiss>知道了</button>
+        </div>`,
+        'idle',
+      );
+      return;
+    }
+
+    setNotice('update-notice hidden', '', 'hidden');
+  }
+
+  async function startUpdateInstall() {
+    if (updateInstallPending) return;
+    updateInstallPending = true;
+    updateDismissedVersion = '';
+    updateDismissedErrorKey = '';
+    render();
+    try {
+      const res = await api('/api/update/install', 'POST', {});
+      if (res.state) {
+        stateEpoch += 1;
+        data = res.state;
+      }
+      render();
+      setTimeout(pollOnce, 200);
+      toast('开始下载新版本…', 'ok');
+    } catch (e) {
+      toast(e.message || '启动更新失败', 'bad', 7000);
+      setTimeout(pollOnce, 200);
+    } finally {
+      updateInstallPending = false;
+      render();
+    }
+  }
+
+  async function cancelUpdateDownload() {
+    if (updateCancelPending) return;
+    updateCancelPending = true;
+    render();
+    try {
+      const res = await api('/api/update/cancel', 'POST', {});
+      if (res.state) {
+        stateEpoch += 1;
+        data = res.state;
+      }
+      render();
+      toast('已取消下载更新');
+    } catch (e) {
+      toast(e.message || '取消下载失败', 'bad', 6000);
+    } finally {
+      updateCancelPending = false;
+      render();
+    }
   }
 
   async function checkUpdate() {
     const btn = $('btnCheckUpdate');
-    if (!btn || btn.disabled) return;
+    if (!btn || btn.disabled || updateCheckPending) return;
+    updateDismissedVersion = '';
+    updateDismissedErrorKey = '';
+    updateCheckPending = true;
     const oldText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '检查中…';
     try {
       const res = await api('/api/update/check', 'POST', {});
+      if (res.state) {
+        stateEpoch += 1;
+        data = res.state;
+      } else if (data && res.ok) {
+        stateEpoch += 1;
+        data.update = {
+          ...(data.update || {}),
+          canSelfUpdate: Boolean(res.canSelfUpdate),
+          checking: false,
+          phase: 'idle',
+          latestVersion: res.latestVersion || '',
+          releaseName: res.releaseName || '',
+          releaseUrl: res.releaseUrl || '',
+          downloadUrl: res.downloadUrl || '',
+          sha256: res.sha256 || '',
+          hasUpdate: Boolean(res.hasUpdate),
+        };
+      }
+      render();
       if (!res.ok) throw new Error(res.error || '检查更新失败');
       if (res.hasUpdate) {
-        showUpdateNotice(res);
         toast(`发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`, 'ok', 6000);
       } else {
-        $('updateNotice').classList.add('hidden');
         toast(`当前已是最新版本 v${res.currentVersion}`, 'ok', 5000);
       }
     } catch (e) {
       toast(e.message || '检查更新失败', 'bad', 7000);
     } finally {
-      btn.disabled = false;
+      updateCheckPending = false;
       btn.textContent = oldText;
+      btn.disabled = isUpdateActive(data && data.update) || Boolean(data && data.update && data.update.checking);
     }
   }
 
@@ -1489,6 +1741,28 @@
     $('btnRefresh').addEventListener('click', refreshStatus);
     $('btnLoginExpired').addEventListener('click', loginExpired);
     $('btnCheckUpdate').addEventListener('click', checkUpdate);
+    $('updateNotice').addEventListener('click', (ev) => {
+      const installBtn = ev.target.closest('[data-update-install]');
+      if (installBtn) {
+        if (!installBtn.disabled) startUpdateInstall();
+        return;
+      }
+      const cancelBtn = ev.target.closest('[data-update-cancel]');
+      if (cancelBtn) {
+        if (!cancelBtn.disabled) cancelUpdateDownload();
+        return;
+      }
+      const dismissBtn = ev.target.closest('[data-update-dismiss]');
+      if (dismissBtn) {
+        const u = (data && data.update) || {};
+        if (u.phase === 'error') {
+          updateDismissedErrorKey = `${u.latestVersion || ''}:${u.error || u.message || ''}`;
+        } else if (u.latestVersion) {
+          updateDismissedVersion = u.latestVersion;
+        }
+        render();
+      }
+    });
     $('btnSubmitEmailCode').addEventListener('click', submitEmailCode);
     $('emailCodeInput').addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') {
