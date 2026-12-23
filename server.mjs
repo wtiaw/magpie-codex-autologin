@@ -4,6 +4,13 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { PROJECT_ROOT, loadConfig, saveConfig } from './src/config.mjs';
 import {
+  loadAutoReloginState,
+  markAutoReloginSkipped,
+  clearAutoReloginSkipped,
+  selectAutoReloginTargets,
+  normalizeAutoCheckIntervalMin,
+} from './src/auto-relogin.mjs';
+import {
   loadAccountsStore,
   ensureAccountsStore,
   upsertAccount,
@@ -62,6 +69,7 @@ const state = {
     finishedAt: 0,
     ok: null,
     results: [],
+    source: 'manual',
   },
   refreshFailed: new Map(),
   refreshInfo: { at: 0, failed: [], summary: '' },
@@ -80,7 +88,10 @@ const state = {
   rebindProgress: null,
   updateChecking: false,
   actualPort: cfg.port,
+  autoCheck: { running: false, lastCheckAt: 0, lastResult: '', nextCheckAt: 0 },
 };
+
+let autoCheckTimer = null;
 
 function addLog(text, level = 'info') {
   const line = { time: Date.now(), level, text: String(text) };
@@ -173,9 +184,13 @@ async function refreshStatus() {
   }
 }
 
+function accountKey(account) {
+  return String(account?.emailLower || account?.email || '').trim().toLowerCase();
+}
+
 function applyAccountBans(accounts) {
   for (const acc of accounts || []) {
-    const ban = state.accountBans.get(acc.emailLower);
+    const ban = state.accountBans.get(accountKey(acc));
     if (ban) {
       acc.status = 'banned';
       acc.message = ban;
@@ -186,6 +201,7 @@ function applyAccountBans(accounts) {
 
 function collectState() {
   const credentials = loadAccountsStore(cfg);
+  const skippedMap = loadAutoReloginState(cfg).skipped;
   const logins = readLogins(cfg);
   const alerts = readAlerts(cfg);
   const concurrency = { ...readCodexConcurrency(cfg), cliEntries: state.cliConcurrency };
@@ -198,6 +214,13 @@ function collectState() {
     concurrency,
   });
   applyAccountBans(accounts);
+  for (const account of accounts) {
+    const skip = skippedMap[accountKey(account)];
+    account.autoReloginSkipped = Boolean(skip);
+    account.autoReloginSkipReason = skip ? String(skip.reason || '') : '';
+    account.autoReloginSkipAt = skip ? Number(skip.failedAt || 0) : 0;
+  }
+  const skippedCount = accounts.filter((account) => account.autoReloginSkipped).length;
   return {
     now: Date.now(),
     version: getAppVersion(),
@@ -213,9 +236,11 @@ function collectState() {
     extraCodexAccounts,
     magpie: state.runtime || { running: false, url: '', version: '' },
     rebindBusy: state.rebindBusy,
+    mailVerifyBusy: state.mailVerifyBusy,
     rebindProgress: state.rebindProgress,
     job: {
       ...state.job,
+      source: state.job.source || 'manual',
       starting: state.starting,
       results: [...state.job.results],
       awaitingEmailCode: state.runner && state.runner.awaitingEmailCode
@@ -230,15 +255,26 @@ function collectState() {
     lastRefresh: state.refreshInfo,
     settings: {
       showBrowser: cfg.showBrowser,
+      autoCheckEnabled: Boolean(cfg.autoCheckEnabled),
+      autoCheckIntervalMin: cfg.autoCheckIntervalMin,
       credentialsPath: cfg.credentialsPath,
       magpieExe: cfg.magpieExe,
       proxy: cfg.proxy,
       port: state.actualPort,
     },
+    autoCheck: {
+      enabled: Boolean(cfg.autoCheckEnabled),
+      intervalMin: cfg.autoCheckIntervalMin,
+      running: state.autoCheck.running,
+      lastCheckAt: state.autoCheck.lastCheckAt,
+      lastResult: state.autoCheck.lastResult,
+      nextCheckAt: cfg.autoCheckEnabled ? state.autoCheck.nextCheckAt : 0,
+      skippedCount,
+    },
   };
 }
 
-async function runLoginJob(emails) {
+async function runLoginJob(emails, { source = 'manual' } = {}) {
   const creds = loadAccountsStore(cfg);
   const targets = [];
   for (const email of emails) {
@@ -265,6 +301,7 @@ async function runLoginJob(emails) {
     finishedAt: 0,
     ok: null,
     results: [],
+    source: source === 'auto' ? 'auto' : 'manual',
   };
 
   const runner = new LoginRunner(cfg, {
@@ -288,11 +325,22 @@ async function runLoginJob(emails) {
       const result = await runner.loginAccountWithRetry(acc);
       state.job.results.push(result);
       if (result.ok) {
+        clearAutoReloginSkipped(cfg, acc.email);
+        for (const user of result.removedUsers || []) clearAutoReloginSkipped(cfg, user);
         state.refreshFailed.delete(acc.emailLower);
         for (const user of result.removedUsers || []) state.refreshFailed.delete(String(user).toLowerCase());
         state.accountBans.delete(acc.emailLower);
-      } else if (isAccountBannedMessage(result.message)) {
-        state.accountBans.set(acc.emailLower, result.message);
+      } else {
+        if (isAccountBannedMessage(result.message)) {
+          state.accountBans.set(acc.emailLower, result.message);
+        }
+        if (source === 'auto' && !runner.cancelRequested) {
+          markAutoReloginSkipped(cfg, acc.email, result.message || '自动重登失败');
+          addLog(
+            `[${acc.email}] 定时自动重登失败，已标记下次不再自动尝试（直到手动点击重新登录）: ${result.message || ''}`,
+            'warn',
+          );
+        }
       }
       if (runner.cancelRequested) break;
     }
@@ -322,9 +370,109 @@ async function runLoginJob(emails) {
   return state.job.results;
 }
 
+function stopAutoCheckTimer() {
+  if (autoCheckTimer) clearTimeout(autoCheckTimer);
+  autoCheckTimer = null;
+  state.autoCheck.nextCheckAt = 0;
+}
+
+function scheduleAutoCheck() {
+  stopAutoCheckTimer();
+  if (!cfg.autoCheckEnabled || state.autoCheck.running) return;
+  const delayMs = cfg.autoCheckIntervalMin * 60 * 1000;
+  state.autoCheck.nextCheckAt = Date.now() + delayMs;
+  autoCheckTimer = setTimeout(() => {
+    runScheduledAutoCheck({ trigger: 'timer' }).catch((e) => addLog('定时检测异常: ' + (e.message || e), 'error'));
+  }, delayMs);
+}
+
+function autoCheckBusy() {
+  return state.autoCheck.running || state.job.running || state.starting || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy || state.refreshPromise;
+}
+
+async function runScheduledAutoCheck({ trigger = 'timer' } = {}) {
+  if (trigger === 'timer' && !cfg.autoCheckEnabled) return { started: false, reason: 'disabled' };
+  if (autoCheckBusy()) {
+    if (trigger === 'timer') {
+      addLog('定时检测跳过：当前有其他任务正在进行中', 'info');
+      state.autoCheck.lastCheckAt = Date.now();
+      state.autoCheck.lastResult = '跳过：当前有其他任务进行中';
+      scheduleAutoCheck();
+    }
+    return { started: false, busy: true, error: '当前已有任务在进行中，请稍后再试' };
+  }
+  state.autoCheck.running = true;
+  state.autoCheck.nextCheckAt = 0;
+  try {
+    const runtime = await updateRuntime().catch(() => state.runtime);
+    if (!runtime || !runtime.running) {
+      addLog('定时检测：未检测到运行中的 magpie，跳过本次自动重登', 'warn');
+      state.autoCheck.lastCheckAt = Date.now();
+      state.autoCheck.lastResult = '未检测到运行中的 magpie';
+      return { ok: false, reason: 'magpie_offline' };
+    }
+    const refreshRes = await refreshStatus();
+    if (!refreshRes || refreshRes.spawnError || refreshRes.timedOut) {
+      state.autoCheck.lastCheckAt = Date.now();
+      state.autoCheck.lastResult = '刷新账号状态失败';
+      return { ok: false, reason: 'refresh_failed' };
+    }
+    const credentials = loadAccountsStore(cfg);
+    const { accounts } = buildStatuses({
+      credentials,
+      logins: readLogins(cfg),
+      alerts: readAlerts(cfg),
+      refreshFailed: state.refreshFailed,
+      cliAccounts: state.cliAccounts,
+    });
+    applyAccountBans(accounts);
+    const currentSkipped = loadAutoReloginState(cfg).skipped;
+    for (const account of accounts) {
+      if (account.status === 'ok' && currentSkipped[accountKey(account)]) {
+        clearAutoReloginSkipped(cfg, account.email);
+        addLog(`[${account.email}] 检测到账号已恢复正常，自动解除跳过标记`, 'info');
+      }
+    }
+    const { targets, skippedAccounts } = selectAutoReloginTargets(
+      accounts,
+      loadAutoReloginState(cfg).skipped,
+    );
+    if (skippedAccounts.length) {
+      addLog(
+        `定时检测：跳过 ${skippedAccounts.length} 个已标记失败的账号 → ${skippedAccounts.map((a) => a.email).join(', ')}`,
+        'info',
+      );
+    }
+    if (!targets.length) {
+      state.autoCheck.lastCheckAt = Date.now();
+      state.autoCheck.lastResult = skippedAccounts.length
+        ? `无新失效账号（跳过 ${skippedAccounts.length} 个失败账号）`
+        : '所有账号登录正常';
+      return { ok: true, attempted: 0, skipped: skippedAccounts.length };
+    }
+    addLog(`定时检测发现 ${targets.length} 个失效账号，开始自动重登 → ${targets.map((a) => a.email).join(', ')}`, 'warn');
+    const results = await runLoginJob(targets.map((a) => a.email), { source: 'auto' });
+    const cancelled = state.job.message === '任务已取消';
+    const okCount = results.filter((result) => result.ok).length;
+    const failCount = results.filter((result) => !result.ok).length;
+    state.autoCheck.lastCheckAt = Date.now();
+    if (cancelled) {
+      state.autoCheck.lastResult = okCount > 0 ? `已取消（此前重登成功 ${okCount} 个）` : '定时自动重登已取消';
+    } else {
+      state.autoCheck.lastResult = failCount > 0
+        ? `自动重登成功 ${okCount} 个，失败 ${failCount} 个（已标记跳过）`
+        : `自动重登成功 ${okCount} 个`;
+    }
+    return { ok: !cancelled && failCount === 0, cancelled, attempted: targets.length, okCount, failCount, skipped: skippedAccounts.length };
+  } finally {
+    state.autoCheck.running = false;
+    scheduleAutoCheck();
+  }
+}
+
 async function startExpiredJob() {
-  if (state.job.running || state.starting || state.concurrencyBusy) {
-    return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '已有登录任务正在进行中', status: 409 };
+  if (state.autoCheck.running || state.job.running || state.starting || state.concurrencyBusy || state.rebindBusy || state.mailVerifyBusy) {
+    return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '当前已有任务在进行中，请稍后再试', status: 409 };
   }
   state.starting = true;
   try {
@@ -339,16 +487,29 @@ async function startExpiredJob() {
     });
     applyAccountBans(accounts);
     const banned = accounts.filter((a) => a.status === 'banned');
+    const skippedMap = loadAutoReloginState(cfg).skipped;
+    const skipped = accounts.filter((a) => (a.status === 'expired' || a.status === 'not_added') && skippedMap[accountKey(a)]);
     if (banned.length) {
       addLog(`以下账号已被封禁或停用，跳过自动重登: ${banned.map((a) => a.email).join(', ')}`, 'warn');
     }
-    const targets = accounts.filter((a) => a.status === 'expired' || a.status === 'not_added').map((a) => a.email);
+    if (skipped.length) {
+      addLog(`以下账号上次自动重登失败已跳过，请手动点击对应账号的「重新登录」恢复: ${skipped.map((a) => a.email).join(', ')}`, 'warn');
+    }
+    const targets = accounts
+      .filter((a) => (a.status === 'expired' || a.status === 'not_added') && !skippedMap[accountKey(a)])
+      .map((a) => a.email);
     if (!targets.length) {
       addLog('没有检测到需要重新登录的账号 🎉', 'success');
-      return { started: false, emails: [], message: '没有需要重新登录的账号' };
+      return {
+        started: false,
+        emails: [],
+        message: skipped.length
+          ? `另有 ${skipped.length} 个失效账号已标记跳过自动重登，请手动点击对应账号的「重新登录」`
+          : '没有需要重新登录的账号',
+      };
     }
     addLog(`待重登账号 (${targets.length}): ${targets.join(', ')}`, 'info');
-    runLoginJob(targets).catch((e) => addLog('登录任务异常: ' + (e.message || e), 'error'));
+    runLoginJob(targets, { source: 'manual' }).catch((e) => addLog('登录任务异常: ' + (e.message || e), 'error'));
     return { started: true, emails: targets };
   } finally {
     state.starting = false;
@@ -356,13 +517,16 @@ async function startExpiredJob() {
 }
 
 async function startSingleJob(email) {
-  if (state.job.running || state.starting || state.concurrencyBusy) {
-    return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '已有登录任务正在进行中', status: 409 };
+  if (state.autoCheck.running || state.job.running || state.starting || state.concurrencyBusy || state.rebindBusy || state.mailVerifyBusy) {
+    return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '当前已有任务在进行中，请稍后再试', status: 409 };
   }
   const creds = loadAccountsStore(cfg);
   const acc = creds.accounts.find((a) => a.emailLower === String(email || '').toLowerCase());
   if (!acc) return { error: '账号配置中找不到该账号', status: 404 };
-  runLoginJob([acc.email]).catch((e) => addLog('登录任务异常: ' + (e.message || e), 'error'));
+  if (clearAutoReloginSkipped(cfg, acc.email)) {
+    addLog(`[${acc.email}] 已解除自动重登跳过标记，开始手动重新登录`, 'info');
+  }
+  runLoginJob([acc.email], { source: 'manual' }).catch((e) => addLog('登录任务异常: ' + (e.message || e), 'error'));
   return { started: true, emails: [acc.email] };
 }
 
@@ -383,6 +547,8 @@ async function completeRebind(pendingRebind, code) {
   });
   state.refreshFailed.delete(oldKey);
   state.accountBans.delete(oldKey);
+  clearAutoReloginSkipped(cfg, pendingRebind.oldEmail);
+  clearAutoReloginSkipped(cfg, pendingRebind.newEmail);
   const newKey = pendingRebind.newEmail.toLowerCase();
   state.accountBans.delete(newKey);
   state.rebinds.delete(newKey);
@@ -450,7 +616,7 @@ function sendJson(res, status, data) {
 }
 
 async function handleAccountConcurrency(req, res) {
-  const isBusy = () => state.job.running || state.starting || state.rebindBusy || state.concurrencyBusy;
+  const isBusy = () => state.autoCheck.running || state.job.running || state.starting || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy;
   const busyError = { error: '当前已有任务在进行中，请稍后再设置并发上限' };
   if (isBusy()) return sendJson(res, 409, busyError);
   const body = (await readBody(req)) ?? {};
@@ -546,7 +712,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
-      if (state.job.running) {
+      if (state.autoCheck.running || state.job.running) {
         sendJson(res, 409, { error: '登录任务进行中，请稍后再检测' });
         return;
       }
@@ -594,7 +760,7 @@ async function handleRequest(req, res) {
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts') {
       const body = await readBody(req);
-      if (state.job.running) {
+      if (state.autoCheck.running || state.job.running) {
         sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再修改账号' });
         return;
       }
@@ -613,6 +779,8 @@ async function handleRequest(req, res) {
         return;
       }
       const oldEmail = String(result.previousEmail || '').toLowerCase();
+      clearAutoReloginSkipped(cfg, body.originalEmail);
+      clearAutoReloginSkipped(cfg, result.email);
       state.accountBans.delete(String(body.originalEmail || body.email || '').trim().toLowerCase());
       if (oldEmail && oldEmail !== result.email.toLowerCase()) {
         state.refreshFailed.delete(oldEmail);
@@ -630,7 +798,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/mailboxes/import') {
-      if (state.job.running) {
+      if (state.autoCheck.running || state.job.running) {
         sendJson(res, 409, { error: '登录任务进行中，请先等待完成后再导入邮箱库' });
         return;
       }
@@ -646,7 +814,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/mailboxes/verify') {
-      if (state.job.running || state.rebindBusy) {
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy) {
         sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再验证邮箱' });
         return;
       }
@@ -717,7 +885,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/begin') {
-      if (state.job.running || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy) {
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy) {
         sendJson(res, 409, { error: '当前已有任务在进行中，请先等待完成后再换绑邮箱' });
         return;
       }
@@ -880,8 +1048,8 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/verify-mailbox') {
-      if (state.job.running || state.rebindBusy) {
-        sendJson(res, 409, { error: '登录任务进行中，请稍后再验证邮箱' });
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再验证邮箱' });
         return;
       }
       if (state.mailVerifyBusy) {
@@ -924,7 +1092,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/verify') {
-      if (state.job.running || state.rebindBusy || state.mailVerifyBusy) {
+      if (state.autoCheck.running || state.job.running || state.rebindBusy || state.mailVerifyBusy) {
         sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再确认换绑' });
         return;
       }
@@ -985,7 +1153,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/import') {
-      if (state.job.running) {
+      if (state.autoCheck.running || state.job.running) {
         sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再导入账号' });
         return;
       }
@@ -1002,7 +1170,7 @@ async function handleRequest(req, res) {
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/delete') {
       const body = await readBody(req);
-      if (state.job.running) {
+      if (state.autoCheck.running || state.job.running) {
         sendJson(res, 409, { error: '登录任务进行中，请先等待完成或取消后再修改账号' });
         return;
       }
@@ -1011,6 +1179,7 @@ async function handleRequest(req, res) {
         sendJson(res, result.status || 400, { error: result.error || '移除失败' });
         return;
       }
+      clearAutoReloginSkipped(cfg, body.email);
       state.refreshFailed.delete(String(body.email || '').trim().toLowerCase());
       state.accountBans.delete(String(body.email || '').trim().toLowerCase());
       state.rebinds.delete(String(body.email || '').trim().toLowerCase());
@@ -1018,14 +1187,47 @@ async function handleRequest(req, res) {
       sendJson(res, 200, { ok: true, state: collectState() });
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/api/auto-check/run') {
+      if (state.autoCheck.running || state.job.running || state.starting || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy || state.refreshPromise) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再试' });
+        return;
+      }
+      runScheduledAutoCheck({ trigger: 'manual' }).catch((e) => addLog('手动触发定时检测异常: ' + (e.message || e), 'error'));
+      sendJson(res, 200, { ok: true, started: true, state: collectState() });
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       const body = await readBody(req);
       const patch = {};
       if (typeof body.showBrowser === 'boolean') patch.showBrowser = body.showBrowser;
+      if (typeof body.autoCheckEnabled === 'boolean') patch.autoCheckEnabled = body.autoCheckEnabled;
+      if (Object.prototype.hasOwnProperty.call(body, 'autoCheckIntervalMin')) {
+        const normalized = normalizeAutoCheckIntervalMin(body.autoCheckIntervalMin);
+        if (!normalized.ok) {
+          sendJson(res, 400, { error: normalized.error });
+          return;
+        }
+        patch.autoCheckIntervalMin = normalized.value;
+      }
       if (Object.keys(patch).length) {
+        const previousEnabled = Boolean(cfg.autoCheckEnabled);
+        const previousInterval = cfg.autoCheckIntervalMin;
         saveConfig(patch);
+        const actualPort = state.actualPort;
         cfg = loadConfig(patch);
-        addLog(`设置已更新: ${patch.showBrowser ? '登录时显示浏览器窗口' : '登录时无头运行浏览器（不显示任何窗口）'}`, 'info');
+        state.actualPort = actualPort;
+        if (Object.prototype.hasOwnProperty.call(patch, 'showBrowser')) {
+          addLog(`设置已更新: ${patch.showBrowser ? '登录时显示浏览器窗口' : '登录时无头运行浏览器（不显示任何窗口）'}`, 'info');
+        }
+        if (previousEnabled !== Boolean(cfg.autoCheckEnabled) || previousInterval !== cfg.autoCheckIntervalMin) {
+          scheduleAutoCheck();
+          addLog(
+            cfg.autoCheckEnabled
+              ? `定时自动检测设置已更新：已开启，每 ${cfg.autoCheckIntervalMin} 分钟检测一次`
+              : '定时自动检测设置已更新：已关闭',
+            'info',
+          );
+        }
       }
       sendJson(res, 200, { ok: true, state: collectState() });
       return;
@@ -1142,6 +1344,10 @@ async function main() {
   console.log(`magpie: ${cfg.magpieExe}`);
   console.log('按 Ctrl+C 可退出\n');
   addLog(`GUI 服务已启动: ${url}`, 'success');
+  scheduleAutoCheck();
+  if (cfg.autoCheckEnabled) {
+    addLog(`定时自动检测已开启：每 ${cfg.autoCheckIntervalMin} 分钟检测一次`, 'info');
+  }
   if (storeInfo && storeInfo.migrated) {
     addLog(`已从 ${storeInfo.migratedFrom} 导入 ${storeInfo.accounts.length} 个账号到 GUI 账号配置`, 'success');
   } else if (storeInfo && storeInfo.errors && storeInfo.errors.length) {
@@ -1161,6 +1367,7 @@ async function main() {
   })().catch(() => {});
 
   const shutdown = async () => {
+    stopAutoCheckTimer();
     try {
       if (state.runner) await state.runner.cancel().catch(() => {});
     } catch {

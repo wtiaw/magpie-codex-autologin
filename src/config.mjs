@@ -18,6 +18,8 @@ const DEFAULT_CONFIG = {
   smsTimeoutSec: 120,
   emailCodeTimeoutSec: 180,
   autoReadEmailCode: true,
+  autoCheckEnabled: false,
+  autoCheckIntervalMin: 30,
 };
 
 function isFile(p) {
@@ -158,6 +160,11 @@ export function loadConfig(overrides = {}) {
   cfg.smsTimeoutSec = Number(cfg.smsTimeoutSec) || 120;
   cfg.emailCodeTimeoutSec = Number(cfg.emailCodeTimeoutSec) || 180;
   cfg.autoReadEmailCode = cfg.autoReadEmailCode !== false;
+  cfg.autoCheckEnabled = Boolean(cfg.autoCheckEnabled);
+  const autoCheckInterval = Number(cfg.autoCheckIntervalMin);
+  cfg.autoCheckIntervalMin = Number.isFinite(autoCheckInterval) && Number.isInteger(autoCheckInterval) && autoCheckInterval >= 1 && autoCheckInterval <= 1440
+    ? autoCheckInterval
+    : 30;
   return cfg;
 }
 

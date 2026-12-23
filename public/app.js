@@ -117,10 +117,11 @@
       .join('');
   }
 
-  function renderAccount(acc, job, isConcurrencyBusy = false) {
+  function renderAccount(acc, job, isConcurrencyBusy = false, isExtraBusy = false) {
     const st = statusOf(acc, job);
-    const isBusy = job && job.running;
-    const isActive = isBusy && job.currentEmail && job.currentEmail.toLowerCase() === acc.email.toLowerCase();
+    const isJobRunning = Boolean(job && job.running);
+    const isBusy = isJobRunning || Boolean(isExtraBusy);
+    const isActive = isJobRunning && job.currentEmail && job.currentEmail.toLowerCase() === acc.email.toLowerCase();
     const totpBadge =
       acc.hasTotp
         ? '<span class="badge badge-blue">2FA</span>'
@@ -148,12 +149,20 @@
         concurrencyBadge = '<span class="badge badge-line" title="Magpie 当前未限制该账号的并发请求数">并发不限</span>';
       }
     }
+    let skipBadge = '';
+    if (acc.autoReloginSkipped) {
+      const skipTime = acc.autoReloginSkipAt ? fmtReset(acc.autoReloginSkipAt) : '';
+      const skipReason = acc.autoReloginSkipReason || '自动重登失败';
+      const skipTip = `上次定时自动重登失败${skipTime ? `（${skipTime}）` : ''}：${skipReason}。已标记下次不再自动尝试，请手动点击「重新登录」解除`;
+      skipBadge = `<span class="badge badge-warn" title="${escapeHtml(skipTip)}">自动重登已跳过</span>`;
+    }
     const msg = acc.message
       ? `<div class="acc-message ${acc.status === 'expired' ? 'bad' : ''}" title="${escapeHtml(acc.message)}">${escapeHtml(acc.message)}</div>`
       : '';
     const needsLogin = acc.status === 'expired' || acc.status === 'not_added';
     const btnCls = needsLogin ? 'btn btn-primary login-btn' : 'btn btn-secondary login-btn';
-    const btnLabel = isBusy ? (isActive ? '登录中…' : '等待中…') : needsLogin ? '重新登录' : '重新登录';
+    const btnLabel = isJobRunning ? (isActive ? '登录中…' : '等待中…') : needsLogin ? '重新登录' : '重新登录';
+    const loginTitle = acc.autoReloginSkipped ? ' title="手动重新登录（将解除自动重登跳过标记）"' : '';
     const isCheckingMail = mailChecks.has(acc.email);
     return `
       <div class="account ${isActive ? 'active' : ''}" data-email="${escapeHtml(acc.email)}">
@@ -165,6 +174,7 @@
             ${emailCodeBadge}
             ${expiryBadge}
             ${concurrencyBadge}
+            ${skipBadge}
           </div>
         </div>
         <div class="acc-status">
@@ -173,7 +183,7 @@
         </div>
         <div class="acc-quota">${renderQuota(acc)}</div>
         <div class="acc-actions">
-          <button type="button" class="${btnCls}" data-login="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>${btnLabel}</button>
+          <button type="button" class="${btnCls}" data-login="${escapeHtml(acc.email)}"${loginTitle} ${isBusy ? 'disabled' : ''}>${btnLabel}</button>
           <button type="button" class="btn btn-sm" data-concurrency="${escapeHtml(acc.email)}" ${isBusy || isConcurrencyBusy || !acc.inMagpie ? 'disabled' : ''} title="${acc.inMagpie ? '设置该账号在 Magpie 中的并发上限' : '请先将该账号添加到 magpie'}">设置并发</button>
           <button type="button" class="btn btn-sm" data-mailcheck="${escapeHtml(acc.email)}" ${isBusy || isCheckingMail ? 'disabled' : ''} title="验证当前邮箱登录/取件接口和收件箱是否可访问">${isCheckingMail ? '验证中…' : '验证收信'}</button>
           <button type="button" class="btn btn-sm" data-rebind="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''} title="将 OpenAI 账号绑定邮箱更换为你的个人邮箱">换绑邮箱</button>
@@ -251,7 +261,11 @@
     $('jobSpinner').classList.toggle('hidden', !job.running);
     $('btnCancel').classList.toggle('hidden', !job.running);
     if (job.running) {
-      $('jobTitle').textContent = job.currentEmail ? `正在自动登录 ${job.currentEmail}` : '正在准备登录任务…';
+      if (job.source === 'auto') {
+        $('jobTitle').textContent = job.currentEmail ? `定时自动登录 ${job.currentEmail}` : '正在准备定时自动登录…';
+      } else {
+        $('jobTitle').textContent = job.currentEmail ? `正在自动登录 ${job.currentEmail}` : '正在准备登录任务…';
+      }
       $('jobStep').textContent = job.message || '处理中…';
     } else {
       $('jobTitle').textContent = job.ok ? `任务完成 · ${job.message}` : `任务结束 · ${job.message}`;
@@ -366,7 +380,73 @@
     const extras = data.extraCodexAccounts || [];
     $('accountsSub').textContent = `${total} 个已配置账号${extras.length ? ` · magpie 里另有 ${extras.length} 个未在账号配置中的 Codex 账号` : ''}`;
 
-    const busy = Boolean(job.running) || Boolean(job.starting);
+    const autoCheck = data.autoCheck || {};
+    const autoCheckEnabled = Boolean(
+      autoCheck.enabled !== undefined
+        ? autoCheck.enabled
+        : data.settings && data.settings.autoCheckEnabled,
+    );
+    const autoCheckIntervalMin = Number(
+      autoCheck.intervalMin || (data.settings && data.settings.autoCheckIntervalMin) || 30,
+    );
+    const autoCheckRunning = Boolean(autoCheck.running);
+
+    const autoCheckEnabledEl = $('autoCheckEnabled');
+    if (autoCheckEnabledEl && document.activeElement !== autoCheckEnabledEl) {
+      autoCheckEnabledEl.checked = autoCheckEnabled;
+    }
+
+    const autoCheckIntervalEl = $('autoCheckInterval');
+    if (autoCheckIntervalEl && document.activeElement !== autoCheckIntervalEl) {
+      const valStr = String(autoCheckIntervalMin);
+      autoCheckIntervalEl.querySelectorAll('option[data-custom-interval="1"]').forEach((opt) => {
+        if (opt.value !== valStr) opt.remove();
+      });
+      if (!Array.from(autoCheckIntervalEl.options).some((opt) => opt.value === valStr)) {
+        const opt = document.createElement('option');
+        opt.value = valStr;
+        opt.textContent = `每 ${autoCheckIntervalMin} 分钟`;
+        opt.setAttribute('data-custom-interval', '1');
+        autoCheckIntervalEl.appendChild(opt);
+      }
+      autoCheckIntervalEl.value = valStr;
+    }
+
+    const autoCheckStatusEl = $('autoCheckStatus');
+    if (autoCheckStatusEl) {
+      const lastCheckAt = Number(autoCheck.lastCheckAt) || 0;
+      const nextCheckAt = Number(autoCheck.nextCheckAt) || 0;
+      const lastResult = autoCheck.lastResult || '';
+      const lastPart = lastCheckAt > 0 && lastResult ? ` · 上次 ${fmtTime(lastCheckAt)}：${lastResult}` : '';
+      if (autoCheckRunning) {
+        autoCheckStatusEl.textContent = '正在定时检测失效账号…';
+      } else if (autoCheckEnabled) {
+        const nextPart = nextCheckAt > 0 ? ` · 下次检测 ${fmtTime(nextCheckAt)}` : '';
+        autoCheckStatusEl.textContent = `已开启${nextPart}${lastPart}`;
+      } else {
+        autoCheckStatusEl.textContent = `已关闭 · 开启后定时检测失效账号并自动重登，失败账号自动跳过直到手动重登${lastPart}`;
+      }
+    }
+
+    const skippedAccounts = accounts.filter((a) => a.autoReloginSkipped);
+    const skippedCount = typeof autoCheck.skippedCount === 'number' ? autoCheck.skippedCount : skippedAccounts.length;
+    const skippedPillEl = $('autoCheckSkippedPill');
+    if (skippedPillEl) {
+      if (skippedCount > 0) {
+        skippedPillEl.classList.remove('hidden');
+        skippedPillEl.textContent = `已跳过 ${skippedCount} 个失败账号`;
+        const skippedEmails = skippedAccounts.map((a) => a.email).join('、');
+        skippedPillEl.title = skippedEmails
+          ? `自动重登失败已跳过：${skippedEmails}。点击对应账号的「重新登录」可解除`
+          : '自动重登失败已跳过，点击对应账号的「重新登录」可解除';
+      } else {
+        skippedPillEl.classList.add('hidden');
+        skippedPillEl.textContent = '';
+        skippedPillEl.title = '';
+      }
+    }
+
+    const busy = Boolean(job.running) || Boolean(job.starting) || autoCheckRunning;
     const conc = data.concurrency || {};
     const inMagpieAccounts = accounts.filter((a) => a.inMagpie);
     const concTotal = typeof conc.total === 'number' ? conc.total : inMagpieAccounts.length;
@@ -419,14 +499,15 @@
     if (!accounts.length) {
       setHtmlIfChanged(accountsEl, '<div class="empty">还没有配置账号，点击右上角「添加账号」添加邮箱、密码和 2FA 密钥。</div>');
     } else {
-      setHtmlIfChanged(accountsEl, accounts.map((a) => renderAccount(a, job, concurrencyBusy)).join(''));
+      setHtmlIfChanged(accountsEl, accounts.map((a) => renderAccount(a, job, concurrencyBusy, busy)).join(''));
     }
 
     renderJob(job);
     renderMailboxes(busy);
     renderLogs(data.logs || []);
     $('btnRefresh').disabled = busy;
-    $('btnLoginExpired').disabled = busy;
+    $('btnLoginExpired').disabled = busy || Boolean(data.rebindBusy) || Boolean(data.mailVerifyBusy) || concurrencyBusy;
+    $('btnRunAutoCheck').disabled = busy || Boolean(data.rebindBusy) || Boolean(data.mailVerifyBusy) || concurrencyBusy;
     $('btnCancel').disabled = !job.running;
     $('btnSetConcurrency').disabled = busy || concurrencyBusy || concTotal === 0;
     $('btnAddAccount').disabled = busy;
@@ -459,7 +540,7 @@
       el.className = 'pill pill-bad';
       el.textContent = 'GUI 服务连接中断';
     } finally {
-      const fast = data && ((data.job && data.job.running) || data.rebindBusy || data.mailVerifyBusy || (data.concurrency && data.concurrency.busy));
+      const fast = data && ((data.job && data.job.running) || (data.autoCheck && data.autoCheck.running) || data.rebindBusy || data.mailVerifyBusy || (data.concurrency && data.concurrency.busy));
       pollTimer = setTimeout(poll, fast ? 400 : 1100);
     }
   }
@@ -474,6 +555,7 @@
     try {
       const res = await api('/api/refresh', 'POST', {});
       if (res.state) {
+        stateEpoch += 1;
         data = res.state;
         render();
       }
@@ -484,7 +566,9 @@
     } finally {
       btn.classList.remove('loading');
       btn.innerHTML = old;
-      btn.disabled = Boolean(data && data.job && data.job.running);
+      btn.disabled = Boolean(
+        data && ((data.job && data.job.running) || (data.job && data.job.starting) || (data.autoCheck && data.autoCheck.running)),
+      );
     }
   }
 
@@ -965,12 +1049,15 @@
     rebindWatchActive = true;
     try {
       while (rebindWatchActive) {
+        const epoch = stateEpoch;
         try {
           const res = await fetch('/api/state', { cache: 'no-store' });
           if (res.ok) {
             const st = await res.json();
-            data = st;
-            if (st.rebindProgress) renderRebindProgress(st.rebindProgress);
+            if (epoch === stateEpoch) {
+              data = st;
+              if (st.rebindProgress) renderRebindProgress(st.rebindProgress);
+            }
           }
         } catch {
           // ignore
@@ -1601,12 +1688,77 @@
       const checked = ev.target.checked;
       try {
         const res = await api('/api/settings', 'POST', { showBrowser: checked });
-        if (res.state) data = res.state;
+        if (res.state) {
+          stateEpoch += 1;
+          data = res.state;
+        }
         render();
         toast(checked ? '已开启：登录时显示浏览器窗口' : '已关闭：登录时无头运行，不显示窗口', 'ok');
       } catch (e) {
         ev.target.checked = !checked;
         toast(e.message || '保存设置失败', 'bad');
+      }
+    });
+
+    $('autoCheckEnabled').addEventListener('change', async (ev) => {
+      const checked = ev.target.checked;
+      try {
+        const res = await api('/api/settings', 'POST', { autoCheckEnabled: checked });
+        if (res.state) {
+          stateEpoch += 1;
+          data = res.state;
+        }
+        render();
+        toast(checked ? '已开启定时检测与自动重登' : '已关闭定时检测与自动重登', 'ok');
+      } catch (e) {
+        ev.target.checked = !checked;
+        toast(e.message || '保存设置失败', 'bad');
+      }
+    });
+
+    $('autoCheckInterval').addEventListener('change', async (ev) => {
+      const val = Number(ev.target.value);
+      const prevVal = String(
+        (data && data.autoCheck && data.autoCheck.intervalMin) ||
+          (data && data.settings && data.settings.autoCheckIntervalMin) ||
+          30,
+      );
+      try {
+        const res = await api('/api/settings', 'POST', { autoCheckIntervalMin: val });
+        if (res.state) {
+          stateEpoch += 1;
+          data = res.state;
+        }
+        render();
+        toast(`已将定时检测间隔设为每 ${val} 分钟`, 'ok');
+      } catch (e) {
+        ev.target.value = prevVal;
+        toast(e.message || '保存检测间隔失败', 'bad');
+      }
+    });
+
+    $('btnRunAutoCheck').addEventListener('click', async () => {
+      const btn = $('btnRunAutoCheck');
+      if (btn.disabled) return;
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '检测中…';
+      try {
+        const res = await api('/api/auto-check/run', 'POST', {});
+        if (res.state) {
+          stateEpoch += 1;
+          data = res.state;
+        }
+        render();
+        toast('已开始执行一次失效检测与自动重登', 'ok');
+        setTimeout(pollOnce, 200);
+      } catch (e) {
+        toast(e.message || '启动定时检测失败', 'bad');
+      } finally {
+        btn.textContent = oldText;
+        btn.disabled = Boolean(
+          data && ((data.job && data.job.running) || (data.job && data.job.starting) || (data.autoCheck && data.autoCheck.running)),
+        );
       }
     });
   }

@@ -65,6 +65,15 @@ import {
 } from '../src/outlook.mjs';
 import { parseImapMessage, extractImapCode, extractImapText } from '../src/imap.mjs';
 import { getAppVersion, compareVersions, parseVersion, parseReleaseTagFromUrl, checkForUpdates } from '../src/update.mjs';
+import { loadConfig } from '../src/config.mjs';
+import {
+  normalizeAutoCheckIntervalMin,
+  loadAutoReloginState,
+  markAutoReloginSkipped,
+  clearAutoReloginSkipped,
+  renameAutoReloginSkipped,
+  selectAutoReloginTargets,
+} from '../src/auto-relogin.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -102,6 +111,69 @@ const SAMPLE_LEGACY = [
   `dave@example.com|pass-d|${FAKE_SECRET}`,
 ].join('\n');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-codex-test-'));
+
+console.log('定时自动检测配置与跳过状态测试');
+test('定时检测间隔只接受 1~1440 分钟的整数', () => {
+  for (const raw of [1, 30, 1440, '15']) {
+    assert.deepEqual(normalizeAutoCheckIntervalMin(raw), { ok: true, value: Number(raw) });
+  }
+  for (const raw of [0, -5, 1441, 1.5, 'abc', null]) {
+    assert.equal(normalizeAutoCheckIntervalMin(raw).ok, false);
+    assert.equal(normalizeAutoCheckIntervalMin(raw).error, '定时检测间隔须为 1~1440 分钟的整数');
+  }
+});
+test('配置默认值与定时检测间隔校验生效', () => {
+  const defaults = loadConfig({ autoCheckEnabled: undefined, autoCheckIntervalMin: undefined });
+  assert.equal(defaults.autoCheckEnabled, false);
+  assert.equal(defaults.autoCheckIntervalMin, 30);
+  assert.equal(loadConfig({ autoCheckEnabled: 1, autoCheckIntervalMin: 1440 }).autoCheckEnabled, true);
+  assert.equal(loadConfig({ autoCheckIntervalMin: 0 }).autoCheckIntervalMin, 30);
+  assert.equal(loadConfig({ autoCheckIntervalMin: 1.5 }).autoCheckIntervalMin, 30);
+});
+test('自动重登跳过状态可持久化、按邮箱忽略大小写并容忍坏文件', () => {
+  const stateFile = path.join(tmpDir, 'auto-state', 'state.json');
+  const previous = process.env.CODEX_AUTOLOGIN_AUTO_STATE;
+  process.env.CODEX_AUTOLOGIN_AUTO_STATE = stateFile;
+  try {
+    assert.deepEqual(loadAutoReloginState({}), { version: 1, skipped: {} });
+    const saved = markAutoReloginSkipped({}, ' Alice@Example.com ', '登录失败', 1234);
+    assert.deepEqual(saved, { email: 'Alice@Example.com', reason: '登录失败', failedAt: 1234 });
+    assert.equal(loadAutoReloginState({}).skipped['alice@example.com'].reason, '登录失败');
+    assert.equal(clearAutoReloginSkipped({}, 'ALICE@example.com'), true);
+    assert.equal(clearAutoReloginSkipped({}, 'alice@example.com'), false);
+    markAutoReloginSkipped({}, 'old@example.com', '失败', 1);
+    assert.equal(renameAutoReloginSkipped({}, 'OLD@example.com', 'new@example.com'), true);
+    assert.equal(loadAutoReloginState({}).skipped['old@example.com'], undefined);
+    assert.equal(loadAutoReloginState({}).skipped['new@example.com'].email, 'new@example.com');
+    fs.writeFileSync(stateFile, '{bad json', 'utf8');
+    assert.deepEqual(loadAutoReloginState({}), { version: 1, skipped: {} });
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_AUTOLOGIN_AUTO_STATE;
+    else process.env.CODEX_AUTOLOGIN_AUTO_STATE = previous;
+  }
+});
+test('定时自动重登只选择未标记的 expired 账号（兼容无 emailLower 的 buildStatuses 输出）', () => {
+  const { accounts: builtAccounts } = buildStatuses({
+    credentials: {
+      accounts: [
+        { email: 'Expired-One@example.com', emailLower: 'expired-one@example.com', lineNumber: 1 },
+        { email: 'Skipped-One@example.com', emailLower: 'skipped-one@example.com', lineNumber: 2 },
+        { email: 'ok@example.com', emailLower: 'ok@example.com', lineNumber: 3 },
+        { email: 'missing@example.com', emailLower: 'missing@example.com', lineNumber: 4 },
+      ],
+    },
+    logins: [
+      { agent: 'codex', user: 'expired-one@example.com', lapsed: 'expired' },
+      { agent: 'codex', user: 'skipped-one@example.com', lapsed: 'expired' },
+      { agent: 'codex', user: 'ok@example.com', plan: 'plus' },
+    ],
+    alerts: {},
+  });
+  builtAccounts.push({ email: 'banned@example.com', status: 'banned' });
+  const selected = selectAutoReloginTargets(builtAccounts, { 'skipped-one@example.com': { email: 'Skipped-One@example.com' } });
+  assert.deepEqual(selected.targets.map((account) => account.email), ['Expired-One@example.com']);
+  assert.deepEqual(selected.skippedAccounts.map((account) => account.email), ['Skipped-One@example.com']);
+});
 
 console.log('凭据解析测试');
 test('解析旧格式凭据文件中的 4 个账号', () => {

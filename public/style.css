@@ -317,6 +317,45 @@ body {
   justify-content: center;
 }
 
+.autocheck-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  margin-bottom: 16px;
+}
+
+.autocheck-left,
+.autocheck-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.autocheck-interval {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.select-input.select-sm {
+  width: auto;
+  min-width: 112px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  border-radius: 9px;
+}
+
+.autocheck-status {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
 .btn {
   appearance: none;
   border: 1px solid transparent;
@@ -649,6 +688,17 @@ body {
 .badge-red {
   background: var(--bad-soft);
   color: var(--bad);
+}
+
+.badge-warn {
+  background: var(--warn-soft);
+  color: #92400e;
+}
+
+@media (prefers-color-scheme: dark) {
+  .badge-warn {
+    color: var(--warn);
+  }
 }
 
 .badge-line {
