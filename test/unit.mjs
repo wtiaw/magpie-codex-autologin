@@ -64,7 +64,7 @@ import {
   normalizeOutlookRestMessage,
 } from '../src/outlook.mjs';
 import { parseImapMessage, extractImapCode, extractImapText } from '../src/imap.mjs';
-import { getAppVersion, compareVersions, parseVersion } from '../src/update.mjs';
+import { getAppVersion, compareVersions, parseVersion, parseReleaseTagFromUrl, checkForUpdates } from '../src/update.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -959,8 +959,73 @@ test('版本号解析与比较', () => {
   assert.equal(compareVersions('1.10.0', '1.9.9'), 1);
   assert.equal(compareVersions('1.5.0', '1.5.1'), -1);
   assert.equal(compareVersions('1.5.0-beta', '1.5.0'), -1);
+  assert.equal(parseReleaseTagFromUrl('https://github.com/wtiaw/magpie-codex-autologin/releases/tag/v1.9.4'), 'v1.9.4');
+  assert.equal(parseReleaseTagFromUrl('https://github.com/wtiaw/magpie-codex-autologin/releases/latest'), '');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(getAppVersion(), String(pkg.version));
+});
+
+testAsync('检查更新优先走 Releases 重定向，避开 GitHub API 403 限流', async () => {
+  let apiHits = 0;
+  let webMode = 'redirect';
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/releases/latest') {
+      if (webMode === 'redirect') {
+        res.writeHead(302, { Location: 'https://github.com/wtiaw/magpie-codex-autologin/releases/tag/v1.9.5' });
+        res.end();
+        return;
+      }
+      if (webMode === 'json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ tag_name: 'v1.9.6' }));
+        return;
+      }
+      res.writeHead(502);
+      res.end('bad gateway');
+      return;
+    }
+    if (req.url === '/api/latest') {
+      apiHits += 1;
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'API rate limit exceeded' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  const opts = {
+    releasesPageUrl: `http://127.0.0.1:${port}/releases/latest`,
+    releasesApiUrl: `http://127.0.0.1:${port}/api/latest`,
+  };
+  try {
+    const r1 = await checkForUpdates({}, '1.9.4', opts);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.latestVersion, '1.9.5');
+    assert.equal(r1.hasUpdate, true);
+    assert.equal(
+      r1.downloadUrl,
+      'https://github.com/wtiaw/magpie-codex-autologin/releases/download/v1.9.5/MagpieCodexAutoLogin.exe',
+    );
+    assert.equal(apiHits, 0);
+
+    webMode = 'json';
+    const r2 = await checkForUpdates({}, '1.9.6', opts);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.latestVersion, '1.9.6');
+    assert.equal(r2.hasUpdate, false);
+    assert.equal(apiHits, 0);
+
+    webMode = 'fail';
+    const r3 = await checkForUpdates({}, '1.9.4', opts);
+    assert.equal(r3.ok, false);
+    assert.equal(apiHits, 1);
+    assert.match(r3.error, /403/);
+    assert.match(r3.error, /限流/);
+  } finally {
+    srv.close();
+  }
 });
 
 console.log('邮箱库与 Outlook 收信测试');
