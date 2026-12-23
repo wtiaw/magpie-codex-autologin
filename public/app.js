@@ -6,6 +6,10 @@
   let pollTimer = null;
   let toastTimer = null;
   let confirmState = { type: '', email: '' };
+  let concurrencyContext = { scope: 'all', email: '', requiresSelection: false, dirty: false };
+  let concurrencyModalToken = 0;
+  let concurrencySaving = false;
+  let stateEpoch = 0;
   let rebindContext = { email: '', newEmail: '' };
   const REBIND_STEPS = ['verify-mailbox', 'send-code', 'read-code', 'confirm'];
   let rebindWatchTimer = null;
@@ -113,7 +117,7 @@
       .join('');
   }
 
-  function renderAccount(acc, job) {
+  function renderAccount(acc, job, isConcurrencyBusy = false) {
     const st = statusOf(acc, job);
     const isBusy = job && job.running;
     const isActive = isBusy && job.currentEmail && job.currentEmail.toLowerCase() === acc.email.toLowerCase();
@@ -136,6 +140,14 @@
       const tip = `账号订阅有效期至 ${subDate.toLocaleString('zh-CN', { hour12: false })}（剩余 ${daysLeft} 天）`;
       expiryBadge = `<span class="badge ${cls}" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
     }
+    let concurrencyBadge = '';
+    if (acc.inMagpie) {
+      if (typeof acc.concurrencyLimit === 'number' && acc.concurrencyLimit > 0) {
+        concurrencyBadge = `<span class="badge badge-blue" title="Magpie 并发上限：同时最多 ${acc.concurrencyLimit} 个请求">并发上限 ${acc.concurrencyLimit}</span>`;
+      } else {
+        concurrencyBadge = '<span class="badge badge-line" title="Magpie 当前未限制该账号的并发请求数">并发不限</span>';
+      }
+    }
     const msg = acc.message
       ? `<div class="acc-message ${acc.status === 'expired' ? 'bad' : ''}" title="${escapeHtml(acc.message)}">${escapeHtml(acc.message)}</div>`
       : '';
@@ -152,6 +164,7 @@
             ${totpBadge}
             ${emailCodeBadge}
             ${expiryBadge}
+            ${concurrencyBadge}
           </div>
         </div>
         <div class="acc-status">
@@ -161,6 +174,7 @@
         <div class="acc-quota">${renderQuota(acc)}</div>
         <div class="acc-actions">
           <button type="button" class="${btnCls}" data-login="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>${btnLabel}</button>
+          <button type="button" class="btn btn-sm" data-concurrency="${escapeHtml(acc.email)}" ${isBusy || isConcurrencyBusy || !acc.inMagpie ? 'disabled' : ''} title="${acc.inMagpie ? '设置该账号在 Magpie 中的并发上限' : '请先将该账号添加到 magpie'}">设置并发</button>
           <button type="button" class="btn btn-sm" data-mailcheck="${escapeHtml(acc.email)}" ${isBusy || isCheckingMail ? 'disabled' : ''} title="验证当前邮箱登录/取件接口和收件箱是否可访问">${isCheckingMail ? '验证中…' : '验证收信'}</button>
           <button type="button" class="btn btn-sm" data-rebind="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''} title="将 OpenAI 账号绑定邮箱更换为你的个人邮箱">换绑邮箱</button>
           <button type="button" class="btn btn-sm" data-edit="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>编辑</button>
@@ -352,20 +366,69 @@
     const extras = data.extraCodexAccounts || [];
     $('accountsSub').textContent = `${total} 个已配置账号${extras.length ? ` · magpie 里另有 ${extras.length} 个未在账号配置中的 Codex 账号` : ''}`;
 
+    const busy = Boolean(job.running) || Boolean(job.starting);
+    const conc = data.concurrency || {};
+    const inMagpieAccounts = accounts.filter((a) => a.inMagpie);
+    const concTotal = typeof conc.total === 'number' ? conc.total : inMagpieAccounts.length;
+    const concLimited = typeof conc.limitedCount === 'number'
+      ? conc.limitedCount
+      : inMagpieAccounts.filter((a) => typeof a.concurrencyLimit === 'number' && a.concurrencyLimit > 0).length;
+    const uniformLimit = conc.uniformLimit === undefined ? (concTotal === 0 ? null : undefined) : conc.uniformLimit;
+    const distinctLimits = Array.isArray(conc.distinctLimits)
+      ? [...conc.distinctLimits].filter((n) => typeof n === 'number').sort((a, b) => a - b)
+      : [];
+    const concurrencyBusy = Boolean(conc.busy);
+
+    const summaryEl = $('concurrencySummary');
+    if (summaryEl) {
+      if (concTotal === 0) {
+        summaryEl.className = 'pill pill-muted';
+        summaryEl.textContent = '并发上限: 暂无账号';
+        summaryEl.title = '当前没有已添加到 Magpie 的 Codex 账号';
+      } else {
+        if (uniformLimit === null) {
+          summaryEl.className = 'pill pill-muted';
+          summaryEl.textContent = '当前并发上限: 不限';
+        } else if (typeof uniformLimit === 'number') {
+          summaryEl.className = 'pill pill-blue';
+          summaryEl.textContent = `当前并发上限: ${uniformLimit}`;
+        } else {
+          summaryEl.className = 'pill pill-warn';
+          if (distinctLimits.length === 1) {
+            summaryEl.textContent = `当前并发上限: ${distinctLimits[0]}（${concLimited}/${concTotal} 已设）`;
+          } else if (distinctLimits.length > 1) {
+            summaryEl.textContent = `当前并发上限: ${distinctLimits[0]}~${distinctLimits[distinctLimits.length - 1]}（${concLimited}/${concTotal} 已设）`;
+          } else {
+            summaryEl.textContent = `当前并发上限: 混合（${concLimited}/${concTotal} 已设）`;
+          }
+        }
+        const breakdown = inMagpieAccounts.map((a) => {
+          const lim = typeof a.concurrencyLimit === 'number' && a.concurrencyLimit > 0
+            ? `并发上限 ${a.concurrencyLimit}`
+            : '并发不限';
+          return `${a.email}: ${lim}`;
+        });
+        if (concTotal > inMagpieAccounts.length) {
+          breakdown.push(`另有 ${concTotal - inMagpieAccounts.length} 个未在账号配置中的 Magpie 账号`);
+        }
+        summaryEl.title = breakdown.length ? `Magpie 并发上限明细：\n${breakdown.join('\n')}` : 'Magpie 中暂无 Codex 账号';
+      }
+    }
+
     const accountsEl = $('accounts');
     if (!accounts.length) {
       setHtmlIfChanged(accountsEl, '<div class="empty">还没有配置账号，点击右上角「添加账号」添加邮箱、密码和 2FA 密钥。</div>');
     } else {
-      setHtmlIfChanged(accountsEl, accounts.map((a) => renderAccount(a, job)).join(''));
+      setHtmlIfChanged(accountsEl, accounts.map((a) => renderAccount(a, job, concurrencyBusy)).join(''));
     }
 
-    const busy = Boolean(job.running) || Boolean(job.starting);
     renderJob(job);
     renderMailboxes(busy);
     renderLogs(data.logs || []);
     $('btnRefresh').disabled = busy;
     $('btnLoginExpired').disabled = busy;
     $('btnCancel').disabled = !job.running;
+    $('btnSetConcurrency').disabled = busy || concurrencyBusy || concTotal === 0;
     $('btnAddAccount').disabled = busy;
     $('btnPasteAccounts').disabled = busy;
     $('btnAddMailbox').disabled = busy;
@@ -382,17 +445,21 @@
   }
 
   async function poll() {
+    const epoch = stateEpoch;
     try {
       const res = await fetch('/api/state', { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      data = await res.json();
-      render();
+      const next = await res.json();
+      if (epoch === stateEpoch) {
+        data = next;
+        render();
+      }
     } catch {
       const el = $('magpieStatus');
       el.className = 'pill pill-bad';
       el.textContent = 'GUI 服务连接中断';
     } finally {
-      const fast = data && ((data.job && data.job.running) || data.rebindBusy || data.mailVerifyBusy);
+      const fast = data && ((data.job && data.job.running) || data.rebindBusy || data.mailVerifyBusy || (data.concurrency && data.concurrency.busy));
       pollTimer = setTimeout(poll, fast ? 400 : 1100);
     }
   }
@@ -678,6 +745,167 @@
   function closeConfirmModal() {
     confirmState = { type: '', email: '' };
     $('confirmModal').classList.add('hidden');
+  }
+
+  function showConcurrencyError(message) {
+    const el = $('concurrencyError');
+    if (!el) return;
+    el.textContent = message || '';
+    el.classList.toggle('hidden', !message);
+  }
+
+  function syncConcurrencyPresetButtons(rawValue, allowOffHighlight = true) {
+    const val = String(rawValue == null ? '' : rawValue).trim();
+    const targetPreset = val === '' ? (allowOffHighlight ? 'off' : '') : val;
+    document.querySelectorAll('#concurrencyModal [data-concurrency-preset]').forEach((btn) => {
+      const preset = btn.getAttribute('data-concurrency-preset');
+      btn.classList.toggle('active', Boolean(targetPreset) && preset === targetPreset);
+    });
+  }
+
+  function openConcurrencyModal(scope, acc) {
+    if (concurrencySaving) return;
+    concurrencyModalToken += 1;
+    const conc = (data && data.concurrency) || {};
+    const accounts = (data && data.accounts) || [];
+    const inMagpieAccounts = accounts.filter((a) => a.inMagpie);
+    showConcurrencyError('');
+    $('concurrencySubmit').disabled = false;
+    $('concurrencySubmit').textContent = '保存';
+    $('concurrencyCancel').disabled = false;
+    $('concurrencyModalClose').disabled = false;
+
+    if (scope === 'single' && acc) {
+      concurrencyContext = { scope: 'single', email: acc.email, requiresSelection: false, dirty: true };
+      $('concurrencyModalTitle').textContent = '设置账号并发上限';
+      const hasLimit = typeof acc.concurrencyLimit === 'number' && acc.concurrencyLimit > 0;
+      $('concurrencyTargetInfo').textContent = `目标账号：${acc.email}（当前：${hasLimit ? `并发上限 ${acc.concurrencyLimit}` : '不限'}）`;
+      const initial = hasLimit ? String(acc.concurrencyLimit) : '';
+      $('concurrencyInput').value = initial;
+      syncConcurrencyPresetButtons(initial, true);
+    } else {
+      const concTotal = typeof conc.total === 'number' ? conc.total : inMagpieAccounts.length;
+      const concLimited = typeof conc.limitedCount === 'number'
+        ? conc.limitedCount
+        : inMagpieAccounts.filter((a) => typeof a.concurrencyLimit === 'number' && a.concurrencyLimit > 0).length;
+      const concUnlimited = typeof conc.unlimitedCount === 'number'
+        ? conc.unlimitedCount
+        : Math.max(0, concTotal - concLimited);
+      const uniformLimit = conc.uniformLimit;
+      const isMixed = uniformLimit !== null && typeof uniformLimit !== 'number';
+      concurrencyContext = { scope: 'all', email: '', requiresSelection: isMixed, dirty: !isMixed };
+      $('concurrencyModalTitle').textContent = '批量设置并发上限';
+      if (typeof uniformLimit === 'number') {
+        $('concurrencyTargetInfo').textContent = `将统一设置当前列表中 ${concTotal} 个已加入 Magpie 的 Codex 账号的并发上限（当前统一上限：${uniformLimit}）`;
+        $('concurrencyInput').value = String(uniformLimit);
+        syncConcurrencyPresetButtons(String(uniformLimit), true);
+      } else if (uniformLimit === null) {
+        $('concurrencyTargetInfo').textContent = `将统一设置当前列表中 ${concTotal} 个已加入 Magpie 的 Codex 账号的并发上限（当前统一为：不限）`;
+        $('concurrencyInput').value = '';
+        syncConcurrencyPresetButtons('', true);
+      } else {
+        $('concurrencyTargetInfo').textContent = `将统一设置当前列表中 ${concTotal} 个已加入 Magpie 的 Codex 账号的并发上限（当前：${concLimited} 个已设上限，${concUnlimited} 个不限；请选择目标并发数或点击「不限」）`;
+        $('concurrencyInput').value = '';
+        syncConcurrencyPresetButtons('', false);
+      }
+    }
+
+    $('concurrencyModal').classList.remove('hidden');
+    setTimeout(() => $('concurrencyInput').focus(), 30);
+  }
+
+  function closeConcurrencyModal(force = false) {
+    if (concurrencySaving && !force) return;
+    concurrencyModalToken += 1;
+    $('concurrencyModal').classList.add('hidden');
+    showConcurrencyError('');
+    concurrencyContext = { scope: 'all', email: '', requiresSelection: false, dirty: false };
+  }
+
+  async function submitConcurrencyModal() {
+    const btn = $('concurrencySubmit');
+    if (btn.disabled || concurrencySaving) return;
+    const input = $('concurrencyInput');
+    const raw = input.value.trim();
+    if (concurrencyContext.requiresSelection && !concurrencyContext.dirty && raw === '') {
+      showConcurrencyError('当前各账号并发上限不一致，请先选择预设值或输入并发数量（点击「不限」可取消限制）');
+      input.focus();
+      return;
+    }
+    if (input.validity && input.validity.badInput) {
+      showConcurrencyError('并发数量必须是 1 到 100 之间的整数，或留空表示不限');
+      input.focus();
+      return;
+    }
+    let limit = null;
+    if (raw !== '') {
+      if (!/^\d+$/.test(raw)) {
+        showConcurrencyError('并发数量必须是 1 到 100 之间的整数，或留空表示不限');
+        input.focus();
+        return;
+      }
+      const num = Number(raw);
+      if (!Number.isInteger(num) || num < 1 || num > 100) {
+        showConcurrencyError('并发数量必须在 1 到 100 之间');
+        input.focus();
+        return;
+      }
+      limit = num;
+    }
+
+    showConcurrencyError('');
+    const token = concurrencyModalToken;
+    const scope = concurrencyContext.scope;
+    const targetEmail = concurrencyContext.email;
+    const oldText = btn.textContent;
+    concurrencySaving = true;
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    $('concurrencyCancel').disabled = true;
+    $('concurrencyModalClose').disabled = true;
+    const payload = scope === 'single' ? { email: targetEmail, limit } : { scope: 'all', limit };
+
+    try {
+      const res = await api('/api/accounts/concurrency', 'POST', payload);
+      if (res.state) {
+        stateEpoch += 1;
+        data = res.state;
+      }
+      render();
+      if (token === concurrencyModalToken) {
+        closeConcurrencyModal(true);
+      }
+
+      const limitText = limit === null ? '不限' : String(limit);
+      const failed = Array.isArray(res.failed) ? res.failed : [];
+      const updated = Array.isArray(res.updated) ? res.updated : [];
+      if (failed.length > 0) {
+        const firstErr = failed[0] && failed[0].error ? `：${failed[0].error}` : '';
+        if (scope === 'single') {
+          toast(`设置 ${targetEmail} 并发上限失败${firstErr}`, 'bad', 6000);
+        } else {
+          toast(`已更新 ${updated.length} 个账号并发为「${limitText}」，${failed.length} 个失败${firstErr}`, 'bad', 7000);
+        }
+      } else if (scope === 'single') {
+        toast(`已将 ${targetEmail} 的并发上限设为「${limitText}」`, 'ok');
+      } else {
+        const countPart = updated.length ? ` ${updated.length} 个` : '全部';
+        toast(`已将${countPart} Magpie 账号的并发上限设为「${limitText}」`, 'ok');
+      }
+    } catch (e) {
+      const msg = e.message || '设置并发上限失败';
+      if (token === concurrencyModalToken) {
+        showConcurrencyError(msg);
+      } else {
+        toast(msg, 'bad', 6000);
+      }
+    } finally {
+      concurrencySaving = false;
+      btn.disabled = false;
+      btn.textContent = oldText;
+      $('concurrencyCancel').disabled = false;
+      $('concurrencyModalClose').disabled = false;
+    }
   }
 
   function showRebindError(message) {
@@ -1227,6 +1455,14 @@
         if (!target.disabled) loginOne(target.getAttribute('data-login'));
         return;
       }
+      if (ev.target.closest('[data-concurrency]')) {
+        const target = ev.target.closest('[data-concurrency]');
+        if (target.disabled) return;
+        const email = target.getAttribute('data-concurrency');
+        const acc = data && (data.accounts || []).find((a) => a.email.toLowerCase() === email.toLowerCase());
+        if (acc) openConcurrencyModal('single', acc);
+        return;
+      }
       if (ev.target.closest('[data-edit]')) {
         const target = ev.target.closest('[data-edit]');
         if (target.disabled) return;
@@ -1253,6 +1489,39 @@
         const target = ev.target.closest('[data-delete]');
         if (target.disabled) return;
         askDeleteAccount(target.getAttribute('data-delete'));
+      }
+    });
+
+    $('btnSetConcurrency').addEventListener('click', () => {
+      if (!$('btnSetConcurrency').disabled) openConcurrencyModal('all', null);
+    });
+    $('concurrencyModalClose').addEventListener('click', closeConcurrencyModal);
+    $('concurrencyCancel').addEventListener('click', closeConcurrencyModal);
+    $('concurrencySubmit').addEventListener('click', submitConcurrencyModal);
+    $('concurrencyModal').addEventListener('click', (ev) => {
+      if (ev.target === $('concurrencyModal')) {
+        closeConcurrencyModal();
+        return;
+      }
+      const presetBtn = ev.target.closest('[data-concurrency-preset]');
+      if (!presetBtn) return;
+      const preset = presetBtn.getAttribute('data-concurrency-preset');
+      const val = preset === 'off' ? '' : preset;
+      concurrencyContext.dirty = true;
+      $('concurrencyInput').value = val;
+      showConcurrencyError('');
+      syncConcurrencyPresetButtons(val, true);
+      $('concurrencyInput').focus();
+    });
+    $('concurrencyInput').addEventListener('input', (ev) => {
+      concurrencyContext.dirty = true;
+      showConcurrencyError('');
+      syncConcurrencyPresetButtons(ev.target.value, true);
+    });
+    $('concurrencyInput').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitConcurrencyModal();
       }
     });
 
@@ -1306,6 +1575,7 @@
     document.addEventListener('keydown', (ev) => {
       if (ev.key !== 'Escape') return;
       if (!$('confirmModal').classList.contains('hidden')) closeConfirmModal();
+      else if (!$('concurrencyModal').classList.contains('hidden')) closeConcurrencyModal();
       else if (!$('accountModal').classList.contains('hidden')) closeAccountModal();
       else if (!$('rebindModal').classList.contains('hidden')) closeRebindModal();
       else if (!$('mailboxModal').classList.contains('hidden')) closeMailboxModal();

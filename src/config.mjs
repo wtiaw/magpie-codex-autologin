@@ -190,6 +190,7 @@ export function magpiePaths(cfg) {
     logins: path.join(dir, 'logins.json'),
     alerts: path.join(dir, 'signin-alerts.json'),
     gateway: path.join(dir, 'gateway.json'),
+    providers: path.join(dir, 'providers.json'),
   };
 }
 

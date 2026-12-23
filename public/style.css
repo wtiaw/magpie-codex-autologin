@@ -154,6 +154,17 @@ body {
   color: var(--blue);
 }
 
+.pill-warn {
+  background: var(--warn-soft);
+  color: #92400e;
+}
+
+@media (prefers-color-scheme: dark) {
+  .pill-warn {
+    color: var(--warn);
+  }
+}
+
 .switch {
   display: inline-flex;
   align-items: center;
@@ -794,9 +805,68 @@ body {
 .head-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.accounts-card .card-head {
+  flex-wrap: wrap;
+}
+
+.concurrency-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.concurrency-presets {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.preset-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--card-2);
+  color: var(--text-2);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 650;
+  font-family: inherit;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease,
+    color 0.14s ease,
+    transform 0.12s ease;
+}
+
+.preset-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  transform: translateY(-1px);
+}
+
+.preset-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: #c2410c;
+}
+
+@media (prefers-color-scheme: dark) {
+  .preset-btn.active {
+    color: var(--accent);
+  }
+}
+
+#concurrencyTargetInfo {
+  overflow-wrap: anywhere;
 }
 
 .modal-overlay {
@@ -1234,6 +1304,9 @@ body {
 @media (max-width: 680px) {
   .app {
     padding: 16px 14px 30px;
+  }
+  .accounts-card .head-actions {
+    justify-content: flex-start;
   }
   .summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -99,6 +99,10 @@
           </div>
           <div class="head-actions">
             <span id="refreshStamp" class="stamp"></span>
+            <div class="concurrency-bar">
+              <span id="concurrencySummary" class="pill pill-muted">并发上限: –</span>
+              <button id="btnSetConcurrency" class="btn btn-secondary btn-sm" type="button" title="批量设置当前列表中已加入 Magpie 的 Codex 账号的并发上限">批量设置并发</button>
+            </div>
             <button id="btnPasteAccounts" class="btn btn-secondary btn-sm" type="button">粘贴导入</button>
             <button id="btnImportAccounts" class="btn btn-secondary btn-sm" type="button">导入</button>
             <button id="btnExportAccounts" class="btn btn-secondary btn-sm" type="button">导出</button>
@@ -283,6 +287,33 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary" id="accountPasteCancel">取消</button>
           <button type="button" class="btn btn-primary" id="accountPasteSubmit">解析并导入</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="concurrencyModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="concurrencyModalTitle">
+      <div class="modal modal-sm">
+        <div class="modal-head">
+          <h3 id="concurrencyModalTitle">设置并发上限</h3>
+          <button type="button" class="icon-btn" id="concurrencyModalClose" aria-label="关闭">✕</button>
+        </div>
+        <div id="concurrencyTargetInfo" class="form-hint"></div>
+        <div class="concurrency-presets" role="group" aria-label="常用并发上限">
+          <button type="button" class="preset-btn" data-concurrency-preset="1">1</button>
+          <button type="button" class="preset-btn" data-concurrency-preset="2">2</button>
+          <button type="button" class="preset-btn" data-concurrency-preset="3">3</button>
+          <button type="button" class="preset-btn" data-concurrency-preset="5">5</button>
+          <button type="button" class="preset-btn" data-concurrency-preset="off">不限</button>
+        </div>
+        <label class="field">
+          <span>并发数量（1~100，留空表示不限）</span>
+          <input id="concurrencyInput" type="number" min="1" max="100" step="1" inputmode="numeric" placeholder="例如 1；留空表示不限并发" />
+        </label>
+        <div class="form-hint">控制 Magpie 中单个 Codex 账号同时发起的请求上限；留空或点击「不限」将取消并发限制。</div>
+        <div id="concurrencyError" class="form-error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="concurrencyCancel">取消</button>
+          <button type="button" class="btn btn-primary" id="concurrencySubmit">保存</button>
         </div>
       </div>
     </div>

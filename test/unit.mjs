@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -21,6 +22,10 @@ import {
 import { generateTotp, base32Decode, totpRemainingSeconds } from '../src/totp.mjs';
 import {
   parseRefreshOutput,
+  parseAccountConcurrencyOutput,
+  readCodexConcurrency,
+  normalizeConcurrencyInput,
+  summarizeConcurrency,
   buildStatuses,
   decodeJwtPayload,
   subscriptionInfoFromLogin,
@@ -194,6 +199,200 @@ test('解析 magpie accounts refresh 输出', () => {
   );
   assert.equal(duplicate.failed.has('same@example.com'), false);
 });
+
+test('解析 Magpie CLI 并发上限，保留账号后缀并区分继承与单独设置', () => {
+  const suffixed = 'alice@example.com · bdb7d6ea';
+  const output = [
+    '',
+    `  ${suffixed} · at most 1 at once (its own)  `,
+    'bob@example.com · no limit at once',
+    'carol@example.com · at most 2 at once',
+    'dave@example.com · no limit at once (its own)',
+    'magpie: ignored',
+  ].join('\r\n');
+  assert.deepEqual(parseAccountConcurrencyOutput(output), new Map([
+    [suffixed, { user: suffixed, limit: 1, own: true }],
+    ['bob@example.com', { user: 'bob@example.com', limit: null, own: false }],
+    ['carol@example.com', { user: 'carol@example.com', limit: 2, own: false }],
+    ['dave@example.com', { user: 'dave@example.com', limit: null, own: true }],
+  ]));
+});
+
+test('从 providers.json 读取 Codex 默认上限与单账号设置', () => {
+  const magpieConfigDir = fs.mkdtempSync(path.join(tmpDir, 'concurrency-providers-'));
+  const file = path.join(magpieConfigDir, 'providers.json');
+  const alice = 'Alice@example.com · bdb7d6ea';
+  fs.writeFileSync(file, JSON.stringify({ providers: [
+    null,
+    { id: 'other', concurrency: 10, accountConcurrency: { 'other@example.com': 99 } },
+    {
+      id: 'codex',
+      maxConcurrency: 4.6,
+      accountConcurrency: {
+        [alice]: 1.6,
+        'bob@example.com': 0,
+        'carol@example.com': -1,
+        'dave@example.com': '9',
+        'eve@example.com': null,
+      },
+    },
+  ] }));
+  const concurrency = readCodexConcurrency({ magpieConfigDir });
+  assert.equal(concurrency.available, true);
+  assert.equal(concurrency.defaultLimit, 5);
+  assert.deepEqual(concurrency.accounts, new Map([
+    [alice, { limit: 2, own: true }],
+    ['bob@example.com', { limit: null, own: true }],
+    ['carol@example.com', { limit: null, own: true }],
+  ]));
+  assert.deepEqual(concurrency.accountsLower.get(alice.toLowerCase()), { limit: 2, own: true });
+});
+
+test('区分缺失或损坏的 providers.json 与没有 Codex 设置的有效文件', () => {
+  const magpieConfigDir = fs.mkdtempSync(path.join(tmpDir, 'concurrency-missing-'));
+  const file = path.join(magpieConfigDir, 'providers.json');
+  const empty = { available: false, defaultLimit: null, accounts: new Map(), accountsLower: new Map() };
+  assert.deepEqual(readCodexConcurrency({ magpieConfigDir }), empty);
+  fs.writeFileSync(file, '{invalid');
+  assert.deepEqual(readCodexConcurrency({ magpieConfigDir }), empty);
+  fs.writeFileSync(file, '{}');
+  assert.deepEqual(readCodexConcurrency({ magpieConfigDir }), { ...empty, available: true });
+});
+
+test('账号状态保留完整 Magpie 标识，优先使用文件并发设置和有效默认值', () => {
+  const magpieConfigDir = fs.mkdtempSync(path.join(tmpDir, 'concurrency-status-'));
+  const file = path.join(magpieConfigDir, 'providers.json');
+  const alice = 'Alice@example.com · bdb7d6ea';
+  const codex = {
+    id: 'codex',
+    accountConcurrency: {
+      [alice]: 2,
+      [alice.toLowerCase()]: 7,
+      'BOB@example.com': 0,
+      'alice@example.com': 99,
+    },
+  };
+  fs.writeFileSync(file, JSON.stringify({ providers: [codex] }));
+  const args = {
+    credentials: {
+      accounts: ['alice', 'bob', 'carol', 'dave', 'eve'].map((user) => ({
+        email: `${user}@example.com`,
+        emailLower: `${user}@example.com`,
+      })),
+    },
+    logins: [alice, 'bob@example.com', 'carol@example.com', 'dave@example.com']
+      .map((user) => ({ agent: 'codex', user })),
+    alerts: {},
+  };
+  const cliEntries = parseAccountConcurrencyOutput([
+    `${alice} · at most 9 at once (its own)`,
+    'bob@example.com · at most 9 at once',
+    'CAROL@example.com · at most 3 at once',
+    'DAVE@example.com · at most 9 at once (its own)',
+    'eve@example.com · at most 9 at once (its own)',
+  ].join('\n'));
+  const getStatuses = () => buildStatuses({
+    ...args,
+    concurrency: { ...readCodexConcurrency({ magpieConfigDir }), cliEntries },
+  }).accounts;
+  const values = (accounts) => accounts.map((a) => [a.magpieUser, a.concurrencyLimit, a.concurrencyOwn]);
+  const configured = getStatuses();
+  assert.equal(configured[4].status, 'not_added');
+  assert.deepEqual(values(configured), [
+    [alice, 2, true],
+    ['bob@example.com', null, true],
+    ['carol@example.com', 3, false],
+    ['dave@example.com', null, false],
+    ['', null, false],
+  ]);
+
+  fs.writeFileSync(file, JSON.stringify({ providers: [{ ...codex, maxConcurrent: 5 }] }));
+  assert.deepEqual(values(getStatuses()).slice(2), [
+    ['carol@example.com', 5, false],
+    ['dave@example.com', 5, false],
+    ['', null, false],
+  ]);
+
+  fs.unlinkSync(file);
+  assert.deepEqual(values(getStatuses()), [
+    [alice, 9, true],
+    ['bob@example.com', 9, false],
+    ['carol@example.com', 3, false],
+    ['dave@example.com', 9, true],
+    ['', null, false],
+  ]);
+  assert.deepEqual(values(buildStatuses(args).accounts)[0], [alice, null, false]);
+});
+
+test('汇总 Magpie 账号统一上限、不限、混合及无账号的情况', () => {
+  const status = (concurrencyLimit) => ({ inMagpie: true, concurrencyLimit });
+  const excluded = { inMagpie: false, concurrencyLimit: 42 };
+  assert.deepEqual(summarizeConcurrency([status(2), status(2), excluded], 4), {
+    total: 2, limitedCount: 2, unlimitedCount: 0, distinctLimits: [2], uniformLimit: 2, defaultLimit: 4,
+  });
+  assert.deepEqual(summarizeConcurrency([status(null), status(null)]), {
+    total: 2, limitedCount: 0, unlimitedCount: 2, distinctLimits: [], uniformLimit: null, defaultLimit: null,
+  });
+  assert.deepEqual(summarizeConcurrency([status(12), status(2), status(null), status(12)]), {
+    total: 4, limitedCount: 3, unlimitedCount: 1, distinctLimits: [2, 12], uniformLimit: 'mixed', defaultLimit: null,
+  });
+  assert.equal(summarizeConcurrency([status(2), status(null)]).uniformLimit, 'mixed');
+  assert.equal(summarizeConcurrency([status(2), status(12)]).uniformLimit, 'mixed');
+  assert.deepEqual(summarizeConcurrency([excluded, null]), {
+    total: 0, limitedCount: 0, unlimitedCount: 0, distinctLimits: [], uniformLimit: null, defaultLimit: null,
+  });
+});
+
+test('校验并发上限输入并转换为 Magpie CLI 参数', () => {
+  for (const raw of [null, undefined, '', 'off', 'unlimited', 0, '0']) {
+    assert.deepEqual(normalizeConcurrencyInput(raw), { ok: true, mode: 'off', limit: null, cliArg: 'off' });
+  }
+  assert.deepEqual(normalizeConcurrencyInput('default'), {
+    ok: true, mode: 'default', limit: null, cliArg: 'default',
+  });
+  for (const raw of [1, 100, '1', ' 10 ', '100']) {
+    assert.deepEqual(normalizeConcurrencyInput(raw), {
+      ok: true, mode: 'limit', limit: Number(raw), cliArg: String(Number(raw)),
+    });
+  }
+  for (const raw of [-1, 101, 1.5, '1.5', NaN, Infinity, 'abc', true, [1], {}]) {
+    assert.deepEqual(normalizeConcurrencyInput(raw), {
+      ok: false, error: '并发上限须为 1~100 的整数，或设为不限',
+    });
+  }
+});
+
+test('通过 Magpie CLI 查询并设置并发上限时完整传递带后缀的账号标识', () => {
+  const cliDir = fs.mkdtempSync(path.join(tmpDir, 'concurrency-cli-'));
+  const magpieModule = new URL('../src/magpie.mjs', import.meta.url).href;
+  const user = 'alice@example.com · bdb7d6ea';
+  fs.writeFileSync(path.join(cliDir, 'provider'), `
+    const [subcommand, provider, account, value, ...rest] = process.argv.slice(2);
+    const user = ${JSON.stringify(user)};
+    if (subcommand !== 'account-concurrency' || provider !== 'codex' || rest.length) process.exit(1);
+    if (account === undefined) console.log(user + ' · at most 4 at once (its own)');
+    else if (account !== user || value !== 'off') {
+      console.error('unexpected arguments');
+      process.exitCode = 2;
+    }
+  `);
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { getCodexConcurrencyFromCli, setAccountConcurrency } from ${JSON.stringify(magpieModule)};
+    const cfg = { magpieExe: process.execPath };
+    const user = ${JSON.stringify(user)};
+    const queried = await getCodexConcurrencyFromCli(cfg);
+    assert.equal(queried.code, 0);
+    assert.deepEqual(queried.entries.get(user), { user, limit: 4, own: true });
+    assert.deepEqual(await setAccountConcurrency(cfg, user, null), {
+      ok: true, code: 0, output: '', error: '', limit: null, mode: 'off',
+    });
+    assert.equal((await setAccountConcurrency(cfg, 'alice@example.com', null)).error, 'unexpected arguments');
+    assert.equal((await setAccountConcurrency(cfg, '  ', 10)).code, null);
+    assert.equal((await setAccountConcurrency(cfg, user, 101)).code, null);
+  `], { cwd: cliDir, timeout: 10000, windowsHide: true });
+});
+
 test('合并 lapsed / refused / 未添加 / refresh 失败状态（不依赖滞后的 signin-alerts）', () => {
   const credentials = {
     accounts: [

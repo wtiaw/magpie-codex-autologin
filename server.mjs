@@ -16,8 +16,13 @@ import {
   getMagpieRuntime,
   readLogins,
   readAlerts,
+  readCodexConcurrency,
   refreshAccounts,
   getAccountsJson,
+  getCodexConcurrencyFromCli,
+  normalizeConcurrencyInput,
+  setAccountConcurrency,
+  summarizeConcurrency,
   buildStatuses,
 } from './src/magpie.mjs';
 import { LoginRunner, isAccountBannedMessage } from './src/login.mjs';
@@ -61,6 +66,8 @@ const state = {
   refreshFailed: new Map(),
   refreshInfo: { at: 0, failed: [], summary: '' },
   cliAccounts: [],
+  cliConcurrency: new Map(),
+  concurrencyBusy: false,
   runtime: null,
   runtimeAt: 0,
   refreshPromise: null,
@@ -117,11 +124,18 @@ function failRebindProgress(step, error) {
 }
 
 let isServerMode = true;
+let cliConcurrencyRefreshId = 0;
 
 async function updateRuntime() {
   state.runtime = await getMagpieRuntime(cfg);
   state.runtimeAt = Date.now();
   return state.runtime;
+}
+
+async function refreshCliConcurrency() {
+  const refreshId = ++cliConcurrencyRefreshId;
+  const res = await getCodexConcurrencyFromCli(cfg).catch(() => null);
+  if (res?.code === 0 && refreshId === cliConcurrencyRefreshId) state.cliConcurrency = res.entries;
 }
 
 async function refreshStatus() {
@@ -139,6 +153,7 @@ async function refreshStatus() {
       summary: res.summary || (failed.size ? `${failed.size} 个账号需要重新登录` : '所有账号登录状态正常'),
     };
     state.cliAccounts = await getAccountsJson(cfg);
+    await refreshCliConcurrency();
     if (res.spawnError) {
       addLog(`无法调用 magpie CLI: ${(res.stderr || '').slice(0, 200)}`, 'error');
     } else if (failed.size) {
@@ -173,12 +188,14 @@ function collectState() {
   const credentials = loadAccountsStore(cfg);
   const logins = readLogins(cfg);
   const alerts = readAlerts(cfg);
+  const concurrency = { ...readCodexConcurrency(cfg), cliEntries: state.cliConcurrency };
   const { accounts, extraCodexAccounts } = buildStatuses({
     credentials,
     logins,
     alerts,
     refreshFailed: state.refreshFailed,
     cliAccounts: state.cliAccounts,
+    concurrency,
   });
   applyAccountBans(accounts);
   return {
@@ -191,6 +208,7 @@ function collectState() {
       total: credentials.accounts.length,
     },
     accounts,
+    concurrency: { ...summarizeConcurrency(accounts, concurrency.defaultLimit), busy: state.concurrencyBusy },
     mailboxes: publicMailboxes(cfg),
     extraCodexAccounts,
     magpie: state.runtime || { running: false, url: '', version: '' },
@@ -198,6 +216,7 @@ function collectState() {
     rebindProgress: state.rebindProgress,
     job: {
       ...state.job,
+      starting: state.starting,
       results: [...state.job.results],
       awaitingEmailCode: state.runner && state.runner.awaitingEmailCode
         ? {
@@ -304,8 +323,8 @@ async function runLoginJob(emails) {
 }
 
 async function startExpiredJob() {
-  if (state.job.running || state.starting) {
-    return { error: '已有登录任务正在进行中', status: 409 };
+  if (state.job.running || state.starting || state.concurrencyBusy) {
+    return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '已有登录任务正在进行中', status: 409 };
   }
   state.starting = true;
   try {
@@ -337,8 +356,8 @@ async function startExpiredJob() {
 }
 
 async function startSingleJob(email) {
-  if (state.job.running || state.starting) {
-    return { error: '已有登录任务正在进行中', status: 409 };
+  if (state.job.running || state.starting || state.concurrencyBusy) {
+    return { error: state.concurrencyBusy ? '正在设置并发上限，请稍后再试' : '已有登录任务正在进行中', status: 409 };
   }
   const creds = loadAccountsStore(cfg);
   const acc = creds.accounts.find((a) => a.emailLower === String(email || '').toLowerCase());
@@ -428,6 +447,77 @@ function sendJson(res, status, data) {
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
+}
+
+async function handleAccountConcurrency(req, res) {
+  const isBusy = () => state.job.running || state.starting || state.rebindBusy || state.concurrencyBusy;
+  const busyError = { error: '当前已有任务在进行中，请稍后再设置并发上限' };
+  if (isBusy()) return sendJson(res, 409, busyError);
+  const body = (await readBody(req)) ?? {};
+  if (isBusy()) return sendJson(res, 409, busyError);
+
+  if (!Object.prototype.hasOwnProperty.call(body, 'limit')) {
+    return sendJson(res, 400, { error: '缺少 limit 参数' });
+  }
+  const normalized = normalizeConcurrencyInput(body.limit);
+  if (!normalized.ok) return sendJson(res, 400, { error: normalized.error });
+
+  if (body.scope !== undefined && body.scope !== 'all' && body.scope !== 'single') {
+    return sendJson(res, 400, { error: 'scope 参数无效' });
+  }
+  const all = body.scope === 'all';
+  if (!all && (typeof body.email !== 'string' || !body.email.trim())) {
+    return sendJson(res, 400, { error: '缺少 email 或 scope=all' });
+  }
+  const { accounts } = collectState();
+  let targets;
+  if (all) {
+    targets = accounts.filter((account) => account.inMagpie && account.magpieUser);
+    if (!targets.length) return sendJson(res, 400, { error: '当前没有已添加到 magpie 的 Codex 账号' });
+  } else {
+    const email = String(body.email).trim().toLowerCase();
+    const account = accounts.find((candidate) => candidate.email.toLowerCase() === email);
+    if (!account) return sendJson(res, 404, { error: '账号配置中找不到该账号' });
+    if (!account.inMagpie || !account.magpieUser) {
+      return sendJson(res, 400, { error: '该账号尚未添加到 magpie，无法设置并发上限' });
+    }
+    targets = [account];
+  }
+
+  const updated = [];
+  const failed = [];
+  const label = normalized.mode === 'default' ? '默认值' : normalized.limit ?? '不限';
+  try {
+    state.concurrencyBusy = true;
+    for (const target of targets) {
+      const result = await setAccountConcurrency(cfg, target.magpieUser, body.limit);
+      if (result.ok) {
+        updated.push(target.email);
+        addLog(`[${target.email}] 并发上限已设为 ${label}`, 'success');
+      } else {
+        const error = result.error || '设置并发上限失败';
+        failed.push({ email: target.email, error });
+        addLog(`[${target.email}] 设置并发上限失败：${error}`, 'warn');
+      }
+    }
+    await refreshCliConcurrency();
+  } finally {
+    state.concurrencyBusy = false;
+  }
+
+  if (!all && failed.length) return sendJson(res, 400, { error: failed[0].error || '设置并发上限失败' });
+  if (!updated.length && failed.length) {
+    return sendJson(res, 400, { error: failed[0].error || '批量设置并发上限失败', failed });
+  }
+  return sendJson(res, 200, {
+    ok: true,
+    scope: all ? 'all' : 'single',
+    limit: normalized.limit,
+    mode: normalized.mode,
+    updated,
+    failed,
+    state: collectState(),
+  });
 }
 
 const STATIC_FILES = {
@@ -535,6 +625,10 @@ async function handleRequest(req, res) {
       sendJson(res, 200, { ok: true, action: result.action, state: collectState() });
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/concurrency') {
+      await handleAccountConcurrency(req, res);
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/mailboxes/import') {
       if (state.job.running) {
         sendJson(res, 409, { error: '登录任务进行中，请先等待完成后再导入邮箱库' });
@@ -623,7 +717,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/accounts/rebind/begin') {
-      if (state.job.running || state.rebindBusy || state.mailVerifyBusy) {
+      if (state.job.running || state.rebindBusy || state.mailVerifyBusy || state.concurrencyBusy) {
         sendJson(res, 409, { error: '当前已有任务在进行中，请先等待完成后再换绑邮箱' });
         return;
       }

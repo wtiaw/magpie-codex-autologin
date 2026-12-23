@@ -38,6 +38,31 @@ export function readAlerts(cfg) {
   return readJson(p.alerts, {}) || {};
 }
 
+export function readProviders(cfg) {
+  const p = magpiePaths(cfg);
+  return readJson(p.providers, null);
+}
+
+export function readCodexConcurrency(cfg) {
+  const data = readProviders(cfg);
+  const available = data !== null && typeof data === 'object' && !Array.isArray(data);
+  const codex = Array.isArray(data?.providers) ? data.providers.find((p) => p && p.id === 'codex') : null;
+  const providerLimit = codex?.concurrency ?? codex?.maxConcurrency ?? codex?.maxConcurrent;
+  const defaultLimit = Number.isFinite(providerLimit) && providerLimit > 0 ? Math.round(providerLimit) : null;
+  const accounts = new Map();
+  const accountsLower = new Map();
+  const overrides = codex?.accountConcurrency;
+  if (overrides && typeof overrides === 'object' && !Array.isArray(overrides)) {
+    for (const [user, value] of Object.entries(overrides)) {
+      if (!Number.isFinite(value)) continue;
+      const entry = { limit: value > 0 ? Math.round(value) : null, own: true };
+      accounts.set(user, entry);
+      accountsLower.set(user.trim().toLowerCase(), entry);
+    }
+  }
+  return { available, defaultLimit, accounts, accountsLower };
+}
+
 export async function getMagpieRuntime(cfg) {
   const p = magpiePaths(cfg);
   const gw = readJson(p.gateway, null);
@@ -82,8 +107,8 @@ export function runMagpie(cfg, args, { timeoutMs = 60000, input } = {}) {
         // ignore
       }
     }, timeoutMs);
-    child.stdout.on('data', (d) => (stdout += d.toString()));
-    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+    child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
     child.on('error', (e) => {
       clearTimeout(timer);
       resolve({ code: -1, stdout, stderr: stderr + String(e.message || e), timedOut, spawnError: true });
@@ -154,6 +179,74 @@ export async function getAccountsJson(cfg) {
     }
   }
   return [];
+}
+
+export function parseAccountConcurrencyOutput(output) {
+  const entries = new Map();
+  const entryPattern = /^(.*?)\s+·\s+(?:at most (\d+) at once|no limit at once)(?:\s+\((its own)\))?$/i;
+  for (const rawLine of String(output || '').split(/\r?\n/)) {
+    const match = rawLine.trim().match(entryPattern);
+    if (!match) continue;
+    const [, rawUser, count, own] = match;
+    const user = rawUser.trim();
+    entries.set(user, { user, limit: count === undefined ? null : Number(count), own: Boolean(own) });
+  }
+  return entries;
+}
+
+export async function getCodexConcurrencyFromCli(cfg) {
+  const res = await runMagpie(cfg, ['provider', 'account-concurrency', 'codex'], { timeoutMs: 20000 });
+  return { ...res, entries: parseAccountConcurrencyOutput(res.stdout) };
+}
+
+export function normalizeConcurrencyInput(raw) {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : raw;
+  if (value == null || value === '' || value === 'off' || value === 'unlimited' || value === 0 || value === '0') {
+    return { ok: true, mode: 'off', limit: null, cliArg: 'off' };
+  }
+  if (value === 'default') return { ok: true, mode: 'default', limit: null, cliArg: 'default' };
+  const limit = typeof value === 'string' ? Number(value) : value;
+  if (Number.isInteger(limit) && limit >= 1 && limit <= 100) {
+    return { ok: true, mode: 'limit', limit, cliArg: String(limit) };
+  }
+  return { ok: false, error: '并发上限须为 1~100 的整数，或设为不限' };
+}
+
+export async function setAccountConcurrency(cfg, magpieUser, limit) {
+  const user = typeof magpieUser === 'string' ? magpieUser.trim() : '';
+  const parsed = normalizeConcurrencyInput(limit);
+  if (!user || !parsed.ok) {
+    return {
+      ok: false,
+      code: null,
+      output: '',
+      error: user ? parsed.error : '缺少 Magpie 账号标识',
+      limit: parsed.limit ?? null,
+      mode: parsed.mode ?? null,
+    };
+  }
+  const args = ['provider', 'account-concurrency', 'codex', user, parsed.cliArg];
+  const res = await runMagpie(cfg, args, { timeoutMs: 20000 });
+  const output = (res.stdout + '\n' + res.stderr).trim();
+  const ok = res.code === 0 && !res.timedOut;
+  let error = '';
+  if (res.timedOut) error = '设置并发上限超时';
+  else if (!ok) error = res.stderr.trim() || output || '设置并发上限失败';
+  return { ok, code: res.code, output, error, limit: parsed.limit, mode: parsed.mode };
+}
+
+export function summarizeConcurrency(accounts, defaultLimit = null) {
+  const inMagpie = accounts.filter((account) => account && account.inMagpie);
+  const limits = inMagpie
+    .map((account) => account.concurrencyLimit)
+    .filter((limit) => typeof limit === 'number' && limit > 0);
+  const total = inMagpie.length;
+  const limitedCount = limits.length;
+  const unlimitedCount = total - limitedCount;
+  const distinctLimits = [...new Set(limits)].sort((a, b) => a - b);
+  let uniformLimit = null;
+  if (limitedCount) uniformLimit = unlimitedCount === 0 && distinctLimits.length === 1 ? distinctLimits[0] : 'mixed';
+  return { total, limitedCount, unlimitedCount, distinctLimits, uniformLimit, defaultLimit: defaultLimit ?? null };
 }
 
 export function getLoginAccountId(entry) {
@@ -276,7 +369,14 @@ export function subscriptionInfoFromLogin(entry) {
   return null;
 }
 
-export function buildStatuses({ credentials, logins, alerts, refreshFailed = new Map(), cliAccounts = [] }) {
+export function buildStatuses({
+  credentials,
+  logins,
+  alerts,
+  refreshFailed = new Map(),
+  cliAccounts = [],
+  concurrency = null,
+}) {
   const loginMap = new Map();
   for (const e of logins) {
     if (e && e.agent === 'codex' && e.user) {
@@ -295,6 +395,10 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
     const key = normalizeMagpieUser(a && a.user);
     if (key) cliMap.set(key, a);
   }
+  const cliConcurrencyLower = new Map();
+  for (const [user, entry] of concurrency?.cliEntries ?? []) {
+    cliConcurrencyLower.set(user.trim().toLowerCase(), entry);
+  }
   const failedMap = new Map();
   for (const [key, value] of refreshFailed || []) {
     const norm = normalizeMagpieUser(key);
@@ -305,6 +409,25 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
     const entry = loginMap.get(emailLower);
     const cli = cliMap.get(emailLower);
     const subscription = entry ? subscriptionInfoFromLogin(entry) : null;
+    const magpieUser = entry ? String(entry.user || '').trim() : '';
+    let concurrencyLimit = null;
+    let concurrencyOwn = false;
+    if (entry && concurrency) {
+      const userLower = magpieUser.toLowerCase();
+      const override = concurrency.accounts?.get(magpieUser) ?? concurrency.accountsLower?.get(userLower);
+      if (override) {
+        concurrencyLimit = override.limit;
+        concurrencyOwn = override.own;
+      } else {
+        const cliEntry = concurrency.cliEntries?.get(magpieUser) ?? cliConcurrencyLower.get(userLower);
+        if (concurrency.available) {
+          concurrencyLimit = concurrency.defaultLimit ?? (cliEntry && !cliEntry.own && cliEntry.limit > 0 ? cliEntry.limit : null);
+        } else if (cliEntry) {
+          concurrencyLimit = cliEntry.limit;
+          concurrencyOwn = cliEntry.own;
+        }
+      }
+    }
     let status = 'ok';
     let message = '';
     if (!entry) {
@@ -330,6 +453,9 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
       seen: entry?.seen || '',
       lastRefresh: entry?.auth?.last_refresh || '',
       inMagpie: Boolean(entry),
+      magpieUser,
+      concurrencyLimit,
+      concurrencyOwn,
       subscriptionUntil: subscription ? subscription.until : '',
       subscriptionStart: subscription ? subscription.start : '',
       subscriptionPlanType: subscription ? subscription.planType : '',
