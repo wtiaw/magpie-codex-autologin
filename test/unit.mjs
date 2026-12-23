@@ -241,6 +241,37 @@ test('识别 Magpie 新版本的 user 后缀（邮箱 · accountId）', () => {
   assert.equal(accounts[0].inMagpie, true);
   assert.equal(accounts[0].plan, 'plus');
   assert.equal(extraCodexAccounts.length, 0);
+  // refresh 输出中的后缀 user 应还原成邮箱键
+  const ref = parseRefreshOutput(
+    [
+      '✓ codex tiffanycolem68793h@outlook.com · 0774f469 renewed',
+      "✗ codex dead@outlook.com · 12345678 dead@outlook.com's sign-in has expired — add the account again to use it",
+    ].join('\n'),
+  );
+  assert.ok(ref.renewed.has('tiffanycolem68793h@outlook.com'));
+  assert.ok(ref.failed.has('dead@outlook.com'));
+  // 同一邮箱同时存在失效旧记录与未失效后缀记录时，优先采用未失效的一条
+  const dup = buildStatuses({
+    credentials: {
+      accounts: [
+        { email: 'TiffanyColeM68793h@outlook.com', emailLower: 'tiffanycolem68793h@outlook.com', lineNumber: 1 },
+        { email: 'dup@outlook.com', emailLower: 'dup@outlook.com', lineNumber: 2 },
+      ],
+    },
+    logins: [
+      { agent: 'codex', user: 'tiffanycolem68793h@outlook.com', lapsed: 'expired', plan: 'free' },
+      { agent: 'codex', user: 'tiffanycolem68793h@outlook.com · 0774f469', plan: 'plus' },
+      { agent: 'codex', user: 'dup@outlook.com · 0774f469' },
+    ],
+    alerts: {},
+    cliAccounts: [],
+    refreshFailed: new Map([['dup@outlook.com · 0774f469', '登录已失效']]),
+  });
+  const dupBy = Object.fromEntries(dup.accounts.map((a) => [a.email, a]));
+  assert.equal(dupBy['TiffanyColeM68793h@outlook.com'].status, 'ok');
+  assert.equal(dupBy['TiffanyColeM68793h@outlook.com'].plan, 'plus');
+  assert.equal(dupBy['dup@outlook.com'].status, 'expired');
+  assert.equal(dupBy['dup@outlook.com'].message, '登录已失效');
 });
 
 test('从 JWT 令牌解析账号订阅到期时间', () => {

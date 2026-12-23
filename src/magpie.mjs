@@ -104,7 +104,7 @@ export function parseRefreshOutput(output) {
     const m = line.match(/^([✓✔✗✘·•])\s+codex\s+(\S+@\S+)\s*(.*)$/);
     if (m) {
       const symbol = m[1];
-      const email = m[2].toLowerCase();
+      const email = normalizeMagpieUser(m[2]);
       const rest = m[3].trim();
       if (symbol === '✗' || symbol === '✘') failed.set(email, rest || '登录已失效');
       else if (symbol === '✓' || symbol === '✔') renewed.add(email);
@@ -180,13 +180,22 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
   for (const e of logins) {
     if (e && e.agent === 'codex' && e.user) {
       const key = normalizeMagpieUser(e.user);
-      if (key) loginMap.set(key, e);
+      if (!key) continue;
+      const prev = loginMap.get(key);
+      // 同一邮箱若同时存在多条记录（例如旧的无后缀记录与新版 \"邮箱 · accountId\" 记录），
+      // 优先保留未失效的那一条。
+      if (!prev || (prev.lapsed && !e.lapsed)) loginMap.set(key, e);
     }
   }
   const cliMap = new Map();
   for (const a of cliAccounts) {
     const key = normalizeMagpieUser(a && a.user);
     if (key) cliMap.set(key, a);
+  }
+  const failedMap = new Map();
+  for (const [key, value] of refreshFailed || []) {
+    const norm = normalizeMagpieUser(key);
+    if (norm) failedMap.set(norm, value);
   }
   const accounts = credentials.accounts.map((acc) => {
     const emailLower = acc.emailLower;
@@ -204,9 +213,9 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
     } else if (entry.refused) {
       status = 'expired';
       message = '登录已被拒绝: ' + String(entry.refused);
-    } else if (refreshFailed && refreshFailed.has(emailLower)) {
+    } else if (failedMap.has(emailLower)) {
       status = 'expired';
-      message = refreshFailed.get(emailLower) || '登录已失效';
+      message = failedMap.get(emailLower) || '登录已失效';
     }
     return {
       ...publicAccount(acc),

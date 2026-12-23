@@ -83,9 +83,11 @@ export function makeDeviceId(email) {
 export function findRebindToken(cfg, email) {
   const target = String(email || '').trim().toLowerCase();
   const logins = readLogins(cfg);
-  const entry = logins.find(
+  const matches = logins.filter(
     (e) => e && e.agent === 'codex' && normalizeMagpieUser(e.user) === target,
   );
+  // 优先选择未失效的那条登录记录
+  const entry = matches.find((e) => !e.lapsed && !e.refused) || matches[0];
   if (!entry) return { ok: false, error: 'Magpie 中找不到该账号，请先完成一次登录' };
   if (entry.lapsed || entry.refused) {
     return { ok: false, error: '该账号当前登录已失效，请先重新登录后再换绑邮箱' };
