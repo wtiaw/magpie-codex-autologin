@@ -270,6 +270,7 @@ async function runLoginJob(emails) {
       state.job.results.push(result);
       if (result.ok) {
         state.refreshFailed.delete(acc.emailLower);
+        for (const user of result.removedUsers || []) state.refreshFailed.delete(String(user).toLowerCase());
         state.accountBans.delete(acc.emailLower);
       } else if (isAccountBannedMessage(result.message)) {
         state.accountBans.set(acc.emailLower, result.message);

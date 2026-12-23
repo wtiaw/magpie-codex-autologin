@@ -11,6 +11,22 @@ function readJson(file, fallback) {
   }
 }
 
+function writeJson(file, value, suffix) {
+  const body = JSON.stringify(value, null, 2) + '\n';
+  const tmp = `${file}.${suffix}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  fs.writeFileSync(tmp, body, 'utf8');
+  try {
+    fs.renameSync(tmp, file);
+  } catch {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw new Error('替换 Magpie 登录文件失败');
+  }
+}
+
 export function readLogins(cfg) {
   const p = magpiePaths(cfg);
   const data = readJson(p.logins, []);
@@ -113,6 +129,7 @@ export function parseRefreshOutput(output) {
       summary = line;
     }
   }
+  for (const email of new Set([...renewed, ...ok])) failed.delete(email);
   return { renewed, failed, ok, summary };
 }
 
@@ -137,6 +154,90 @@ export async function getAccountsJson(cfg) {
     }
   }
   return [];
+}
+
+export function getLoginAccountId(entry) {
+  const tokens = entry?.auth?.tokens || {};
+  const explicit = String(tokens.account_id || '').trim();
+  if (explicit) return explicit;
+  for (const key of ['access_token', 'id_token']) {
+    const payload = decodeJwtPayload(tokens[key]);
+    const accountId = payload?.['https://api.openai.com/auth']?.chatgpt_account_id;
+    if (accountId) return String(accountId).trim();
+  }
+  return '';
+}
+
+export function findActiveCodexLogin(cfg, email) {
+  const target = normalizeMagpieUser(email);
+  if (!target) return { entry: null, accountId: '', activeUser: '', error: '缺少登录邮箱' };
+  const matches = readLogins(cfg).filter(
+    (entry) =>
+      entry &&
+      entry.agent === 'codex' &&
+      !entry.lapsed &&
+      !entry.refused &&
+      normalizeMagpieUser(entry.user) === target,
+  );
+  matches.sort((a, b) => {
+    const aTime = Date.parse(String(a.auth?.last_refresh || a.seen || '')) || 0;
+    const bTime = Date.parse(String(b.auth?.last_refresh || b.seen || '')) || 0;
+    return bTime - aTime;
+  });
+  const entry = matches[0] || null;
+  const accountId = getLoginAccountId(entry);
+  if (!entry) return { entry: null, accountId: '', activeUser: '', error: 'Magpie 未找到新登录的有效记录' };
+  if (!accountId) return { entry, accountId: '', activeUser: normalizeMagpieUser(entry.user), error: '新登录记录缺少 account_id' };
+  return { entry, accountId, activeUser: normalizeMagpieUser(entry.user), error: '' };
+}
+
+export function cleanupDuplicateLogins(cfg, { accountId, activeUser = '' } = {}) {
+  const file = magpiePaths(cfg).logins;
+  const targetAccountId = String(accountId || '').trim();
+  if (!targetAccountId) return { removed: 0, skipped: true, reason: '缺少 account_id' };
+  let snapshotText = '';
+  let data = null;
+  try {
+    snapshotText = fs.readFileSync(file, 'utf8');
+    data = JSON.parse(snapshotText);
+  } catch (e) {
+    return { removed: 0, skipped: true, reason: `无法读取 Magpie 登录文件: ${e.message || e}` };
+  }
+  if (!Array.isArray(data)) return { removed: 0, skipped: true, reason: 'Magpie 登录文件格式不是数组' };
+
+  const activeTarget = normalizeMagpieUser(activeUser);
+  const active = data.some(
+    (entry) =>
+      entry &&
+      entry.agent === 'codex' &&
+      !entry.lapsed &&
+      !entry.refused &&
+      getLoginAccountId(entry) === targetAccountId &&
+      (!activeTarget || normalizeMagpieUser(entry.user) === activeTarget),
+  );
+  if (!active) return { removed: 0, skipped: true, reason: '未确认同 account_id 的有效登录记录' };
+
+  const stale = new Set(
+    data.filter(
+      (entry) =>
+        entry &&
+        entry.agent === 'codex' &&
+        (entry.lapsed || entry.refused) &&
+        getLoginAccountId(entry) === targetAccountId,
+    ),
+  );
+  if (!stale.size) return { removed: 0, accountId: targetAccountId, removedUsers: [] };
+
+  try {
+    if (fs.readFileSync(file, 'utf8') !== snapshotText) {
+      return { removed: 0, skipped: true, reason: 'Magpie 登录文件在清理前已变化，请稍后重试' };
+    }
+    writeJson(file, data.filter((entry) => !stale.has(entry)), 'dedupe');
+    const removedUsers = [...new Set([...stale].map((entry) => normalizeMagpieUser(entry.user)).filter(Boolean))];
+    return { removed: stale.size, accountId: targetAccountId, removedUsers };
+  } catch (e) {
+    return { removed: 0, error: String(e.message || e), accountId: targetAccountId, removedUsers: [] };
+  }
 }
 
 export function decodeJwtPayload(token) {
@@ -184,7 +285,9 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
       const prev = loginMap.get(key);
       // 同一邮箱若同时存在多条记录（例如旧的无后缀记录与新版 \"邮箱 · accountId\" 记录），
       // 优先保留未失效的那一条。
-      if (!prev || (prev.lapsed && !e.lapsed)) loginMap.set(key, e);
+      const prevInvalid = Boolean(prev && (prev.lapsed || prev.refused));
+      const nextInvalid = Boolean(e.lapsed || e.refused);
+      if (!prev || (prevInvalid && !nextInvalid)) loginMap.set(key, e);
     }
   }
   const cliMap = new Map();

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { PROJECT_ROOT, sleep } from './config.mjs';
-import { startAddCodex } from './magpie.mjs';
+import { cleanupDuplicateLogins, findActiveCodexLogin, startAddCodex } from './magpie.mjs';
 import { TotpService } from './totp.mjs';
 import { fetchSmsText, pollSmsCode } from './sms.mjs';
 import { fetchEmailCodeText, pollEmailCode, parseEmailCodeResponse } from './email.mjs';
@@ -1155,8 +1155,25 @@ export class LoginRunner {
         throw new Error(`magpie 换取登录令牌失败${done.timeout ? '（超时）' : ''}${tail ? ': ' + tail : ''}`);
       }
       this.log(`[${email}] 登录成功，magpie 已更新账号${done.addedEmail ? ': ' + done.addedEmail : ''}`, 'success');
+      const active = findActiveCodexLogin(this.cfg, done.addedEmail || email);
+      const cleanup = active.accountId
+        ? cleanupDuplicateLogins(this.cfg, { accountId: active.accountId, activeUser: active.activeUser })
+        : { removed: 0, skipped: true, reason: active.error || '无法确认新登录账号' };
+      if (cleanup.removed) {
+        this.log(`[${email}] 已清理 ${cleanup.removed} 条同账号的旧失效记录，Magpie 将使用当前登录`, 'info');
+      } else if (cleanup.error) {
+        this.log(`[${email}] 清理 Magpie 旧失效记录失败: ${cleanup.error}`, 'warn');
+      } else if (cleanup.skipped) {
+        this.log(`[${email}] 已登录，但未清理旧记录: ${cleanup.reason}`, 'warn');
+      }
       this.onStep('done', '登录成功');
-      return { ok: true, email, addedEmail: done.addedEmail || email, message: '登录成功' };
+      return {
+        ok: true,
+        email,
+        addedEmail: done.addedEmail || email,
+        message: '登录成功',
+        removedUsers: cleanup.removedUsers || [],
+      };
     } catch (e) {
       const message = String(e.message || e);
       this.log(`[${email}] 登录失败: ${message}`, 'error');

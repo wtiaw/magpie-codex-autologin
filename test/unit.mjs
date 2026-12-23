@@ -25,6 +25,8 @@ import {
   decodeJwtPayload,
   subscriptionInfoFromLogin,
   normalizeMagpieUser,
+  cleanupDuplicateLogins,
+  getLoginAccountId,
 } from '../src/magpie.mjs';
 import { parseSmsResponse } from '../src/sms.mjs';
 import { parseEmailCodeResponse } from '../src/email.mjs';
@@ -184,6 +186,13 @@ test('解析 magpie accounts refresh 输出', () => {
   assert.ok(r.failed.get('b@example.com').includes('expired'));
   assert.ok(r.ok.has('c@example.com'));
   assert.equal(r.summary, "magpie: 1 of 3 accounts couldn't be renewed");
+  const duplicate = parseRefreshOutput(
+    [
+      "✗ codex same@example.com same@example.com's sign-in has expired",
+      '✓ codex same@example.com renewed',
+    ].join('\n'),
+  );
+  assert.equal(duplicate.failed.has('same@example.com'), false);
 });
 test('合并 lapsed / refused / 未添加 / refresh 失败状态（不依赖滞后的 signin-alerts）', () => {
   const credentials = {
@@ -273,6 +282,106 @@ test('识别 Magpie 新版本的 user 后缀（邮箱 · accountId）', () => {
   assert.equal(dupBy['TiffanyColeM68793h@outlook.com'].plan, 'plus');
   assert.equal(dupBy['dup@outlook.com'].status, 'expired');
   assert.equal(dupBy['dup@outlook.com'].message, '登录已失效');
+});
+
+test('有效记录优先于 refused 旧记录', () => {
+  const { accounts } = buildStatuses({
+    credentials: {
+      accounts: [{ email: 'refused@example.com', emailLower: 'refused@example.com', lineNumber: 1 }],
+    },
+    logins: [
+      { agent: 'codex', user: 'refused@example.com', refused: 'revoked' },
+      { agent: 'codex', user: 'refused@example.com · active', plan: 'plus' },
+    ],
+    alerts: {},
+    cliAccounts: [],
+  });
+  assert.equal(accounts[0].status, 'ok');
+  assert.equal(accounts[0].plan, 'plus');
+});
+
+test('从显式 account_id 或 JWT claim 读取 OpenAI 账号 ID', () => {
+  const payload = {
+    'https://api.openai.com/auth': { chatgpt_account_id: 'jwt-account' },
+  };
+  const jwt = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+  assert.equal(getLoginAccountId({ auth: { tokens: { account_id: 'explicit-account', access_token: jwt } } }), 'explicit-account');
+  assert.equal(getLoginAccountId({ auth: { tokens: { access_token: jwt } } }), 'jwt-account');
+  assert.equal(getLoginAccountId({ auth: { tokens: {} } }), '');
+});
+
+test('登录成功后按 account_id 清理跨邮箱的失效重复记录', () => {
+  const magpieDir = path.join(tmpDir, 'duplicate-logins-magpie');
+  fs.mkdirSync(magpieDir, { recursive: true });
+  const loginsFile = path.join(magpieDir, 'logins.json');
+  fs.writeFileSync(
+    loginsFile,
+    JSON.stringify([
+      {
+        id: 'old-row',
+        agent: 'codex',
+        user: 'old@example.com',
+        lapsed: 'old@example.com sign-in has expired',
+        auth: { tokens: { account_id: 'same-account' } },
+      },
+      {
+        id: 'new-row',
+        agent: 'codex',
+        user: 'new@example.com · same-acc',
+        auth: { tokens: { account_id: 'same-account' } },
+      },
+      {
+        id: 'other-row',
+        agent: 'codex',
+        user: 'other@example.com',
+        lapsed: 'revoked',
+        auth: { tokens: { account_id: 'other-account' } },
+      },
+    ]),
+    'utf8',
+  );
+  const result = cleanupDuplicateLogins(
+    { magpieConfigDir: magpieDir },
+    { accountId: 'same-account', activeUser: 'new@example.com' },
+  );
+  assert.equal(result.removed, 1);
+  assert.deepEqual(result.removedUsers, ['old@example.com']);
+  const remaining = JSON.parse(fs.readFileSync(loginsFile, 'utf8'));
+  assert.deepEqual(
+    remaining.map((entry) => entry.user),
+    ['new@example.com · same-acc', 'other@example.com'],
+  );
+});
+
+test('清理不会删除不同 account_id 或缺少 account_id 的记录', () => {
+  const magpieDir = path.join(tmpDir, 'duplicate-logins-protected');
+  fs.mkdirSync(magpieDir, { recursive: true });
+  const loginsFile = path.join(magpieDir, 'logins.json');
+  fs.writeFileSync(
+    loginsFile,
+    JSON.stringify([
+      {
+        agent: 'codex',
+        user: 'same@example.com',
+        lapsed: 'expired',
+        auth: { tokens: { account_id: 'other-account' } },
+      },
+      {
+        agent: 'codex',
+        user: 'same@example.com · active',
+        auth: { tokens: { account_id: 'active-account' } },
+      },
+      { agent: 'codex', user: 'same@example.com', lapsed: 'legacy', auth: { tokens: {} } },
+    ]),
+    'utf8',
+  );
+  const result = cleanupDuplicateLogins(
+    { magpieConfigDir: magpieDir },
+    { accountId: 'active-account', activeUser: 'same@example.com' },
+  );
+  assert.equal(result.removed, 0);
+  assert.equal(Boolean(result.skipped), false);
+  assert.equal(JSON.parse(fs.readFileSync(loginsFile, 'utf8')).length, 3);
 });
 
 test('从 JWT 令牌解析账号订阅到期时间', () => {
