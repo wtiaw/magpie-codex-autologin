@@ -10,6 +10,15 @@ const TOKEN_URLS = [
 const SCOPE = 'https://graph.microsoft.com/Mail.Read offline_access';
 const GRAPH_MESSAGES_URL =
   'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$top=10&$select=id,subject,bodyPreview,body,receivedDateTime,from&$orderby=receivedDateTime%20desc';
+const REST_SELECT = 'Id,Subject,BodyPreview,Body,ReceivedDateTime,From';
+
+function outlookRestMessagesUrl(base, top) {
+  const count = Math.max(1, Math.min(25, Number(top) || 10));
+  return (
+    `${base}/api/v2.0/me/mailfolders/inbox/messages?$top=${count}` +
+    `&$select=${REST_SELECT}&$orderby=ReceivedDateTime%20desc`
+  );
+}
 
 const tokenCache = new Map();
 
@@ -39,9 +48,14 @@ async function exchangeRefreshToken(cfg, mailbox) {
   try {
     const attempts = [];
     for (const url of TOKEN_URLS) {
-      attempts.push({ url, form: { client_id: mailbox.clientId, grant_type: 'refresh_token', refresh_token: mailbox.refreshToken } });
       attempts.push({
         url,
+        scoped: false,
+        form: { client_id: mailbox.clientId, grant_type: 'refresh_token', refresh_token: mailbox.refreshToken },
+      });
+      attempts.push({
+        url,
+        scoped: true,
         form: {
           client_id: mailbox.clientId,
           grant_type: 'refresh_token',
@@ -75,15 +89,17 @@ async function exchangeRefreshToken(cfg, mailbox) {
         }
         tokenCache.set(String(mailbox.email || '').toLowerCase(), {
           accessToken: json.access_token,
+          scope: String(json.scope || ''),
           expiresAt: Date.now() + Math.max(60, expiresIn - 60) * 1000,
           clientId: mailbox.clientId,
           refreshToken: mailbox.refreshToken,
         });
-        return { ok: true, accessToken: json.access_token };
+        return { ok: true, accessToken: json.access_token, scope: String(json.scope || '') };
       }
       const err = json && json.error ? `${json.error}${json.error_description ? ': ' + short(json.error_description) : ''}` : short(text);
       lastError = `Outlook OAuth HTTP ${res.status()}${err ? ' ' + err : ''}`;
-      if (json && ['invalid_grant', 'interaction_required', 'consent_required'].includes(json.error)) break;
+      const fatal = json && ['invalid_grant', 'interaction_required', 'consent_required'].includes(json.error);
+      if (fatal && !attempt.scoped) break;
     }
     return { ok: false, error: lastError };
   } finally {
@@ -101,9 +117,17 @@ async function getAccessToken(cfg, mailbox, { force = false } = {}) {
     cached.refreshToken === mailbox.refreshToken &&
     cached.expiresAt > Date.now() + 30000
   ) {
-    return { ok: true, accessToken: cached.accessToken };
+    return { ok: true, accessToken: cached.accessToken, scope: cached.scope || '' };
   }
   return exchangeRefreshToken(cfg, mailbox);
+}
+
+export function pickOutlookApi(scope) {
+  const text = String(scope || '');
+  if (/graph\.microsoft\.com/i.test(text)) return { kind: 'graph', base: 'https://graph.microsoft.com/v1.0' };
+  if (/outlook\.office365\.com/i.test(text)) return { kind: 'rest', base: 'https://outlook.office365.com' };
+  if (/outlook\.office\.com/i.test(text)) return { kind: 'rest', base: 'https://outlook.office.com' };
+  return { kind: 'graph', base: 'https://graph.microsoft.com/v1.0' };
 }
 
 function normalizeGraphMessage(m) {
@@ -118,51 +142,87 @@ function normalizeGraphMessage(m) {
   };
 }
 
+export function normalizeOutlookRestMessage(m) {
+  const sender = (m && m.From && m.From.EmailAddress) || {};
+  return {
+    id: String((m && m.Id) || ''),
+    subject: String((m && m.Subject) || ''),
+    preview: String((m && m.BodyPreview) || ''),
+    body: String((m && m.Body && m.Body.Content) || ''),
+    receivedAt: String((m && m.ReceivedDateTime) || ''),
+    from: [sender.Name, sender.Address].filter(Boolean).join(' '),
+  };
+}
+
+function describeGraphError(json, text) {
+  if (json && json.error) {
+    return `${json.error.code || json.error}: ${short(json.error.message || json.error_description || '')}`;
+  }
+  return short(text);
+}
+
 export async function fetchOutlookMessages(cfg, mailbox, { top = 10 } = {}) {
   if (!hasOutlookOAuth(mailbox)) {
     return { ok: false, error: 'Outlook 邮箱未配置 clientid 和刷新令牌' };
   }
   let tokenRes = await getAccessToken(cfg, mailbox);
   if (!tokenRes.ok) return tokenRes;
-  const url = top === 10 ? GRAPH_MESSAGES_URL : GRAPH_MESSAGES_URL.replace('$top=10', `$top=${Math.max(1, Math.min(25, top))}`);
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  let api = pickOutlookApi(tokenRes.scope);
+  let lastError = 'Outlook 收件箱读取失败';
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     const ctx = await newRequestContext(cfg);
     try {
+      const url =
+        api.kind === 'graph'
+          ? GRAPH_MESSAGES_URL.replace('$top=10', `$top=${Math.max(1, Math.min(25, top))}`)
+          : outlookRestMessagesUrl(api.base, top);
       const res = await ctx.get(url, {
         headers: { Authorization: `Bearer ${tokenRes.accessToken}`, Accept: 'application/json' },
         timeout: 25000,
       });
       const text = await res.text();
-      if (res.status() === 401 && attempt === 0) {
-        clearTokenCache(mailbox.email);
-        tokenRes = await getAccessToken(cfg, mailbox, { force: true });
-        if (!tokenRes.ok) return tokenRes;
-        continue;
-      }
       let json = null;
       try {
         json = text ? JSON.parse(text) : null;
       } catch {
         // ignore
       }
+      if (res.status() === 401) {
+        lastError = `Outlook 收件箱读取失败: HTTP 401 ${describeGraphError(json, text)}`;
+        if (attempt === 0) {
+          clearTokenCache(mailbox.email);
+          tokenRes = await getAccessToken(cfg, mailbox, { force: true });
+          if (!tokenRes.ok) return tokenRes;
+          api = pickOutlookApi(tokenRes.scope);
+          continue;
+        }
+        if (api.kind === 'graph') {
+          api = { kind: 'rest', base: 'https://outlook.office.com' };
+          continue;
+        }
+        if (api.base !== 'https://outlook.office365.com') {
+          api = { kind: 'rest', base: 'https://outlook.office365.com' };
+          continue;
+        }
+        return { ok: false, error: lastError };
+      }
       if (!res.ok()) {
-        const msg =
-          json && json.error
-            ? `${json.error.code || json.error}: ${short(json.error.message || json.error_description || '')}`
-            : short(text);
+        const msg = describeGraphError(json, text);
         return { ok: false, error: `Outlook 收件箱读取失败: HTTP ${res.status()}${msg ? ' ' + msg : ''}` };
       }
-      const messages = (Array.isArray(json && json.value) ? json.value : [])
-        .map(normalizeGraphMessage)
+      const rawList = Array.isArray(json && json.value) ? json.value : [];
+      const messages = rawList
+        .map(api.kind === 'graph' ? normalizeGraphMessage : normalizeOutlookRestMessage)
         .sort((a, b) => Date.parse(b.receivedAt || 0) - Date.parse(a.receivedAt || 0));
       return { ok: true, messages };
     } catch (e) {
-      if (attempt === 1) return { ok: false, error: `Outlook 收件箱读取失败: ${e.message || e}` };
+      lastError = `Outlook 收件箱读取失败: ${e.message || e}`;
+      if (attempt === 3) return { ok: false, error: lastError };
     } finally {
       await ctx.dispose().catch(() => {});
     }
   }
-  return { ok: false, error: 'Outlook 收件箱读取失败' };
+  return { ok: false, error: lastError };
 }
 
 export function outlookFingerprint(messages) {

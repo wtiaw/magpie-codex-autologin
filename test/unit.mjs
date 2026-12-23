@@ -36,7 +36,13 @@ import {
   upsertMailbox,
   markMailboxBound,
 } from '../src/mailboxes.mjs';
-import { outlookFingerprint, extractOutlookCode, hasOutlookOAuth } from '../src/outlook.mjs';
+import {
+  outlookFingerprint,
+  extractOutlookCode,
+  hasOutlookOAuth,
+  pickOutlookApi,
+  normalizeOutlookRestMessage,
+} from '../src/outlook.mjs';
 import { parseImapMessage, extractImapCode, extractImapText } from '../src/imap.mjs';
 import { getAppVersion, compareVersions, parseVersion } from '../src/update.mjs';
 
@@ -677,6 +683,27 @@ test('从 Outlook 邮件提取验证码与指纹', () => {
   assert.equal(hasOutlookOAuth({ clientId: 'c', refreshToken: 'r' }), true);
   assert.equal(hasOutlookOAuth({ clientId: 'c' }), false);
   assert.notEqual(outlookFingerprint([openaiMsg, otherMsg]), outlookFingerprint([openaiMsg]));
+});
+
+test('按刷新令牌 scope 选择 Graph 或 Outlook REST 接口', () => {
+  assert.equal(pickOutlookApi('https://graph.microsoft.com/Mail.Read').kind, 'graph');
+  const consumer = pickOutlookApi('https://outlook.office.com/Mail.ReadWrite https://outlook.office.com/IMAP.AccessAsUser.All');
+  assert.equal(consumer.kind, 'rest');
+  assert.equal(consumer.base, 'https://outlook.office.com');
+  const business = pickOutlookApi('https://outlook.office365.com/Mail.Read');
+  assert.equal(business.base, 'https://outlook.office365.com');
+  const restMsg = normalizeOutlookRestMessage({
+    Id: 'abc',
+    Subject: 'Your temporary ChatGPT verification code',
+    BodyPreview: 'Enter this code',
+    Body: { ContentType: 'HTML', Content: '<p>Your code is 246810</p>' },
+    ReceivedDateTime: '2026-12-23T01:00:00Z',
+    From: { EmailAddress: { Name: 'ChatGPT', Address: 'noreply@tm.openai.com' } },
+  });
+  assert.equal(restMsg.id, 'abc');
+  assert.equal(restMsg.from, 'ChatGPT noreply@tm.openai.com');
+  assert.match(restMsg.body, /246810/);
+  assert.equal(extractOutlookCode([restMsg]), '246810');
 });
 
 function buildSampleImapMail(code) {
