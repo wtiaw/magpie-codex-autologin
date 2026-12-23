@@ -69,6 +69,7 @@ const state = {
   rebinds: new Map(),
   mailVerifyBusy: false,
   rebindBusy: false,
+  rebindProgress: null,
   updateChecking: false,
   actualPort: cfg.port,
 };
@@ -81,6 +82,37 @@ function addLog(text, level = 'info') {
     const tag = level === 'error' ? 'ERR' : level === 'warn' ? 'WRN' : level === 'success' ? 'OK ' : '   ';
     console.log(`[${new Date(line.time).toLocaleTimeString()}] ${tag} ${line.text}`);
   }
+}
+
+function setRebindProgress(patch) {
+  state.rebindProgress = { ...(state.rebindProgress || {}), ...patch, updatedAt: Date.now() };
+}
+
+function resetRebindProgress({ email = '', newEmail = '', phase = 'begin' } = {}) {
+  state.rebindProgress = {
+    active: true,
+    phase,
+    step: 'verify-mailbox',
+    email,
+    newEmail,
+    message: '正在验证新邮箱能否正常收信…',
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    ok: null,
+    error: '',
+  };
+}
+
+function failRebindProgress(step, error) {
+  setRebindProgress({
+    active: false,
+    phase: 'error',
+    step,
+    ok: false,
+    error: String(error || '换绑失败'),
+    message: String(error || '换绑失败'),
+    finishedAt: Date.now(),
+  });
 }
 
 let isServerMode = true;
@@ -161,6 +193,8 @@ function collectState() {
     mailboxes: publicMailboxes(cfg),
     extraCodexAccounts,
     magpie: state.runtime || { running: false, url: '', version: '' },
+    rebindBusy: state.rebindBusy,
+    rebindProgress: state.rebindProgress,
     job: {
       ...state.job,
       results: [...state.job.results],
@@ -315,7 +349,9 @@ async function completeRebind(pendingRebind, code) {
   const oldKey = pendingRebind.oldEmail.toLowerCase();
   const verified = await verifyChangeEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail, code);
   if (!verified.ok) {
-    return { ok: false, error: verified.error || '确认换绑失败' };
+    const err = verified.error || '确认换绑失败';
+    failRebindProgress('confirm', err);
+    return { ok: false, error: err };
   }
   state.rebinds.delete(oldKey);
   const renamed = renameAccountEmail(cfg, pendingRebind.oldEmail, pendingRebind.newEmail);
@@ -329,7 +365,7 @@ async function completeRebind(pendingRebind, code) {
   const newKey = pendingRebind.newEmail.toLowerCase();
   state.accountBans.delete(newKey);
   state.rebinds.delete(newKey);
-  let message = `邮箱已换绑为 ${pendingRebind.newEmail}`;
+  let message = `邮箱已换绑为 ${pendingRebind.newEmail}（OpenAI 账号本身、密码与 2FA 不变，登录邮箱已更新）`;
   if (!renamed.ok) {
     message += `；更新本地账号配置失败: ${renamed.error}`;
     addLog(`[${pendingRebind.oldEmail}] 换绑成功但更新本地账号配置失败: ${renamed.error}`, 'warn');
@@ -346,6 +382,15 @@ async function completeRebind(pendingRebind, code) {
     `[${pendingRebind.oldEmail}] 换绑邮箱成功: ${pendingRebind.newEmail}${magpieUpdated ? '（Magpie 账号已同步）' : '（请重新登录 Magpie）'}`,
     'success',
   );
+  setRebindProgress({
+    active: false,
+    phase: 'done',
+    step: 'done',
+    ok: true,
+    error: '',
+    message,
+    finishedAt: Date.now(),
+  });
   return {
     ok: true,
     oldEmail: pendingRebind.oldEmail,
@@ -616,6 +661,7 @@ async function handleRequest(req, res) {
         return;
       }
       state.rebindBusy = true;
+      resetRebindProgress({ email: acc.email, newEmail });
       const runner = new LoginRunner(cfg, {
         log: (text) => addLog(text, 'info'),
         onStep: () => {},
@@ -625,6 +671,7 @@ async function handleRequest(req, res) {
         addLog(`[${acc.email}] 换绑前先验证新邮箱 ${newEmail} 是否能正常收信…`, 'info');
         const mailboxCheck = await runner.verifyMailboxEntry(mailbox);
         if (!mailboxCheck.ok) {
+          failRebindProgress('verify-mailbox', `新邮箱验证失败: ${mailboxCheck.message || '无法收信'}`);
           addLog(`[${acc.email}] 新邮箱验证失败: ${mailboxCheck.message}`, 'error');
           sendJson(res, 400, { error: `新邮箱验证失败: ${mailboxCheck.message || '无法收信'}` });
           return;
@@ -632,6 +679,10 @@ async function handleRequest(req, res) {
         const saved = upsertMailbox(cfg, mailbox);
         if (saved.ok) addLog(`[${acc.email}] 新邮箱已验证并保存到邮箱库: ${newEmail}`, 'info');
         addLog(`[${acc.email}] 新邮箱验证通过: ${mailboxCheck.message}`, 'success');
+        setRebindProgress({
+          step: 'send-code',
+          message: '新邮箱收信验证通过，正在向 OpenAI 发送换绑验证码…',
+        });
         const newProvider = mailboxProvider(mailbox.email, mailbox);
         let outlookBaseline = '';
         let imapBaseline = '';
@@ -644,6 +695,7 @@ async function handleRequest(req, res) {
         addLog(`[${acc.email}] 正在向新邮箱 ${newEmail} 发送换绑验证码…`, 'info');
         const result = await beginChangeEmail(cfg, acc.email, newEmail);
         if (!result.ok) {
+          failRebindProgress('send-code', result.error || '发送换绑验证码失败');
           addLog(`[${acc.email}] 换绑邮箱失败: ${result.error}`, 'error');
           sendJson(res, 400, { error: result.error || '发送换绑验证码失败' });
           return;
@@ -656,6 +708,11 @@ async function handleRequest(req, res) {
         };
         state.rebinds.set(acc.emailLower, pendingRebind);
         addLog(`[${acc.email}] 已向新邮箱 ${newEmail} 发送换绑验证码，正在尝试自动读取…`, 'info');
+        setRebindProgress({
+          step: 'read-code',
+          newEmail: pendingRebind.newEmail,
+          message: `换绑验证码已发送到 ${pendingRebind.newEmail}，正在自动读取新邮箱验证码…`,
+        });
         let autoCode = '';
         try {
           if (newProvider === 'outlook' && hasOutlookOAuth(mailbox)) {
@@ -678,6 +735,7 @@ async function handleRequest(req, res) {
         }
         if (autoCode) {
           addLog(`[${acc.email}] 已自动读取新邮箱验证码，正在确认换绑…`, 'info');
+          setRebindProgress({ step: 'confirm', message: '已自动读取到新邮箱验证码，正在确认换绑并同步账号…' });
           const done = await completeRebind(pendingRebind, autoCode);
           if (done.ok) {
             sendJson(res, 200, { ok: true, completed: true, needsCode: false, ...done, state: collectState() });
@@ -685,6 +743,13 @@ async function handleRequest(req, res) {
           }
           addLog(`[${acc.email}] 自动读取的验证码确认失败: ${done.error}，请手动输入验证码`, 'warn');
         }
+        setRebindProgress({
+          active: false,
+          phase: 'needs-code',
+          step: 'needs-code',
+          ok: null,
+          message: `验证码已发送到 ${pendingRebind.newEmail}，请手动输入新邮箱收到的 6 位验证码`,
+        });
         sendJson(res, 200, {
           ok: true,
           completed: false,
@@ -692,9 +757,11 @@ async function handleRequest(req, res) {
           email: acc.email,
           newEmail: pendingRebind.newEmail,
           message: `新邮箱验证通过，换绑验证码已发送到 ${newEmail}，请查收并输入验证码`,
+          state: collectState(),
         });
       } catch (e) {
         const message = String(e.message || e);
+        failRebindProgress(state.rebindProgress?.step || 'error', message);
         addLog(`[${acc.email}] 换绑邮箱异常: ${message}`, 'error');
         sendJson(res, 400, { error: message });
       } finally {
@@ -770,6 +837,17 @@ async function handleRequest(req, res) {
         return;
       }
       addLog(`[${pendingRebind.oldEmail}] 正在确认换绑新邮箱 ${pendingRebind.newEmail}…`, 'info');
+      setRebindProgress({
+        active: true,
+        phase: 'verify',
+        step: 'confirm',
+        email: pendingRebind.oldEmail,
+        newEmail: pendingRebind.newEmail,
+        message: '正在确认换绑验证码并同步账号…',
+        startedAt: Date.now(),
+        ok: null,
+        error: '',
+      });
       const done = await completeRebind(pendingRebind, code);
       if (!done.ok) {
         addLog(`[${pendingRebind.oldEmail}] 换绑邮箱失败: ${done.error}`, 'error');

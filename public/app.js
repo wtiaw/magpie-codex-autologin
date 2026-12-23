@@ -7,6 +7,9 @@
   let toastTimer = null;
   let pendingDeleteEmail = '';
   let rebindContext = { email: '', newEmail: '' };
+  const REBIND_STEPS = ['verify-mailbox', 'send-code', 'read-code', 'confirm'];
+  let rebindWatchTimer = null;
+  let rebindWatchActive = false;
   const mailChecks = new Set();
   const mailboxChecks = new Set();
 
@@ -389,8 +392,8 @@
       el.className = 'pill pill-bad';
       el.textContent = 'GUI 服务连接中断';
     } finally {
-      const fast = data && data.job && data.job.running;
-      pollTimer = setTimeout(poll, fast ? 600 : 1100);
+      const fast = data && ((data.job && data.job.running) || data.rebindBusy || data.mailVerifyBusy);
+      pollTimer = setTimeout(poll, fast ? 400 : 1100);
     }
   }
 
@@ -665,6 +668,89 @@
     el.classList.toggle('hidden', !message);
   }
 
+  function resetRebindProgressView() {
+    const panel = $('rebindProgress');
+    if (!panel) return;
+    panel.classList.add('hidden');
+    $('rebindProgressText').textContent = '准备中…';
+    $('rebindProgressTime').textContent = '';
+    $('rebindSpinner').classList.remove('hidden');
+    $('rebindSteps')
+      .querySelectorAll('li')
+      .forEach((li) => li.classList.remove('done', 'active', 'error', 'skipped'));
+  }
+
+  function renderRebindProgress(p) {
+    const panel = $('rebindProgress');
+    if (!panel) return;
+    if (!p) {
+      panel.classList.add('hidden');
+      return;
+    }
+    panel.classList.remove('hidden');
+    const active = Boolean(p.active);
+    const spinner = $('rebindSpinner');
+    if (spinner) spinner.classList.toggle('hidden', !active);
+    $('rebindProgressText').textContent = p.message || (active ? '处理中…' : '');
+    const started = Number(p.startedAt) || 0;
+    const ended = Number(p.finishedAt) || Date.now();
+    $('rebindProgressTime').textContent = started ? `${Math.max(0, Math.round((ended - started) / 1000))}s` : '';
+    let cur = REBIND_STEPS.indexOf(p.step);
+    if (p.phase === 'done') cur = REBIND_STEPS.length;
+    const needManual = p.phase === 'needs-code';
+    if (needManual) cur = REBIND_STEPS.indexOf('read-code');
+    if (p.phase === 'error') cur = Math.max(0, cur);
+    $('rebindSteps')
+      .querySelectorAll('li')
+      .forEach((li) => {
+        const idx = REBIND_STEPS.indexOf(li.getAttribute('data-step'));
+        li.classList.remove('done', 'active', 'error', 'skipped');
+        if (p.phase === 'done') li.classList.add('done');
+        else if (p.phase === 'error' && idx === cur) li.classList.add('error');
+        else if (needManual && idx < cur) li.classList.add('done');
+        else if (needManual && idx === cur) li.classList.add('skipped');
+        else if (idx < cur) li.classList.add('done');
+        else if (idx === cur) li.classList.add(active ? 'active' : 'done');
+      });
+  }
+
+  async function rebindWatchLoop() {
+    if (rebindWatchActive) return;
+    rebindWatchActive = true;
+    try {
+      while (rebindWatchActive) {
+        try {
+          const res = await fetch('/api/state', { cache: 'no-store' });
+          if (res.ok) {
+            const st = await res.json();
+            data = st;
+            if (st.rebindProgress) renderRebindProgress(st.rebindProgress);
+          }
+        } catch {
+          // ignore
+        }
+        if (!rebindWatchActive) break;
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    } finally {
+      rebindWatchActive = false;
+    }
+  }
+
+  function startRebindWatch() {
+    if (rebindWatchTimer) clearInterval(rebindWatchTimer);
+    rebindWatchTimer = setInterval(() => {
+      if (data && data.rebindProgress) renderRebindProgress(data.rebindProgress);
+    }, 200);
+    rebindWatchLoop();
+  }
+
+  function stopRebindWatch() {
+    rebindWatchActive = false;
+    if (rebindWatchTimer) clearInterval(rebindWatchTimer);
+    rebindWatchTimer = null;
+  }
+
   function populateRebindMailboxSelect() {
     const sel = $('rebindMailboxSelect');
     if (!sel) return;
@@ -715,14 +801,17 @@
     $('rebindStep2').classList.add('hidden');
     $('rebindSend').disabled = false;
     $('rebindVerify').disabled = false;
+    resetRebindProgressView();
     showRebindError('');
     $('rebindModal').classList.remove('hidden');
     setTimeout(() => $('rebindNewEmail').focus(), 30);
   }
 
   function closeRebindModal() {
+    stopRebindWatch();
     $('rebindModal').classList.add('hidden');
     showRebindError('');
+    resetRebindProgressView();
     rebindContext = { email: '', newEmail: '' };
   }
 
@@ -748,6 +837,15 @@
     const oldText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '验证邮箱并发送中…';
+    resetRebindProgressView();
+    renderRebindProgress({
+      active: true,
+      phase: 'begin',
+      step: 'verify-mailbox',
+      message: '正在验证新邮箱能否正常收信…',
+      startedAt: Date.now(),
+    });
+    startRebindWatch();
     toast('正在验证新邮箱能否正常收信，请稍候…', '', 6000);
     try {
       const res = await api('/api/accounts/rebind/begin', 'POST', {
@@ -760,10 +858,11 @@
       if (res.state) {
         data = res.state;
         render();
+        renderRebindProgress(res.state.rebindProgress);
       }
       if (res.completed) {
         closeRebindModal();
-        toast(res.message || `邮箱已换绑为 ${res.email}`, 'ok', 8000);
+        toast(res.message || `邮箱已换绑为 ${res.email}（OpenAI 账号本身不变，登录邮箱已更新）`, 'ok', 9000);
         return;
       }
       rebindContext.newEmail = res.newEmail || newEmail;
@@ -775,7 +874,17 @@
       toast(res.message || '新邮箱验证通过，验证码已发送', 'ok', 6000);
     } catch (e) {
       showRebindError(e.message || '换绑邮箱失败');
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) {
+          data = await res.json();
+          renderRebindProgress(data.rebindProgress);
+        }
+      } catch {
+        // ignore
+      }
     } finally {
+      stopRebindWatch();
       btn.disabled = false;
       btn.textContent = oldText;
     }
@@ -794,6 +903,14 @@
     const oldText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '确认中…';
+    renderRebindProgress({
+      active: true,
+      phase: 'verify',
+      step: 'confirm',
+      message: '正在确认换绑验证码并同步账号…',
+      startedAt: Date.now(),
+    });
+    startRebindWatch();
     try {
       const res = await api('/api/accounts/rebind/verify', 'POST', {
         email: rebindContext.email,
@@ -803,12 +920,23 @@
       if (res.state) {
         data = res.state;
         render();
+        renderRebindProgress(res.state.rebindProgress);
       }
       closeRebindModal();
-      toast(res.message || `邮箱已换绑为 ${res.email}`, 'ok');
+      toast(res.message || `邮箱已换绑为 ${res.email}（OpenAI 账号本身不变，登录邮箱已更新）`, 'ok', 9000);
     } catch (e) {
       showRebindError(e.message || '确认换绑失败');
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) {
+          data = await res.json();
+          renderRebindProgress(data.rebindProgress);
+        }
+      } catch {
+        // ignore
+      }
     } finally {
+      stopRebindWatch();
       btn.disabled = false;
       btn.textContent = oldText;
     }
@@ -1119,6 +1247,7 @@
     $('rebindMailboxSelect').addEventListener('change', fillRebindFromMailbox);
     $('rebindVerify').addEventListener('click', verifyRebind);
     $('rebindBack').addEventListener('click', () => {
+      resetRebindProgressView();
       $('rebindStep2').classList.add('hidden');
       $('rebindStep1').classList.remove('hidden');
       $('rebindCode').value = '';

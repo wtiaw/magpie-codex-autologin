@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { request } from 'playwright-core';
 import { magpiePaths } from './config.mjs';
-import { readLogins, decodeJwtPayload } from './magpie.mjs';
+import { readLogins, decodeJwtPayload, normalizeMagpieUser } from './magpie.mjs';
 
 const CHAT_ORIGIN = 'https://chatgpt.com';
 const ELIGIBILITY_PATH = '/backend-api/accounts/change_email/eligibility';
@@ -84,7 +84,7 @@ export function findRebindToken(cfg, email) {
   const target = String(email || '').trim().toLowerCase();
   const logins = readLogins(cfg);
   const entry = logins.find(
-    (e) => e && e.agent === 'codex' && String(e.user || '').toLowerCase() === target,
+    (e) => e && e.agent === 'codex' && normalizeMagpieUser(e.user) === target,
   );
   if (!entry) return { ok: false, error: 'Magpie 中找不到该账号，请先完成一次登录' };
   if (entry.lapsed || entry.refused) {
@@ -99,7 +99,7 @@ export function findRebindToken(cfg, email) {
   }
   const auth = claims['https://api.openai.com/auth'] || {};
   const accountId = String(auth.chatgpt_account_id || entry.auth?.tokens?.account_id || '');
-  const currentEmail = String(auth.email || entry.user || email).trim();
+  const currentEmail = String(auth.email || normalizeMagpieUser(entry.user) || email).trim();
   return { ok: true, token, accountId, email: currentEmail, deviceId: makeDeviceId(email) };
 }
 
@@ -234,8 +234,9 @@ export function updateMagpieLoginEmail(cfg, oldEmail, newEmail) {
     const target = String(oldEmail || '').toLowerCase();
     let changed = false;
     for (const entry of data) {
-      if (entry && entry.agent === 'codex' && String(entry.user || '').toLowerCase() === target) {
-        entry.user = newEmail;
+      if (entry && entry.agent === 'codex' && normalizeMagpieUser(entry.user) === target) {
+        const suffix = String(entry.user || '').match(/(\s+[·•].*)$/);
+        entry.user = newEmail + (suffix ? suffix[1] : '');
         if (typeof entry.email === 'string' && entry.email.toLowerCase() === target) entry.email = newEmail;
         changed = true;
       }

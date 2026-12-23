@@ -194,6 +194,20 @@
         </div>
         <div class="form-hint">将把该 OpenAI 账号的绑定邮箱改为你的个人邮箱，聊天记录与账号数据保持不变。</div>
         <div class="form-hint">当前账号：<strong id="rebindOldEmail"></strong></div>
+        <div class="form-hint">换绑只更改登录/绑定邮箱，OpenAI 账号本身、聊天记录、密码与 2FA 都保持不变。</div>
+        <div id="rebindProgress" class="rebind-progress hidden">
+          <div class="rebind-progress-head">
+            <span class="rebind-spinner" id="rebindSpinner"></span>
+            <span class="rebind-progress-text" id="rebindProgressText">准备中…</span>
+            <span class="rebind-progress-time" id="rebindProgressTime"></span>
+          </div>
+          <ol class="rebind-steps" id="rebindSteps">
+            <li data-step="verify-mailbox"><span class="rb-dot"></span><span>验证新邮箱收信</span></li>
+            <li data-step="send-code"><span class="rb-dot"></span><span>发送换绑验证码</span></li>
+            <li data-step="read-code"><span class="rb-dot"></span><span>自动读取验证码</span></li>
+            <li data-step="confirm"><span class="rb-dot"></span><span>确认换绑并同步</span></li>
+          </ol>
+        </div>
         <div id="rebindStep1">
           <label class="field">
             <span>从邮箱库选择（可选）</span>

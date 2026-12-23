@@ -19,12 +19,24 @@ import {
   renameAccountEmail,
 } from '../src/credentials.mjs';
 import { generateTotp, base32Decode, totpRemainingSeconds } from '../src/totp.mjs';
-import { parseRefreshOutput, buildStatuses, decodeJwtPayload, subscriptionInfoFromLogin } from '../src/magpie.mjs';
+import {
+  parseRefreshOutput,
+  buildStatuses,
+  decodeJwtPayload,
+  subscriptionInfoFromLogin,
+  normalizeMagpieUser,
+} from '../src/magpie.mjs';
 import { parseSmsResponse } from '../src/sms.mjs';
 import { parseEmailCodeResponse } from '../src/email.mjs';
 import { emailProvider } from '../src/mailbox.mjs';
 import { isRetryableLoginFailure, isAccountBannedMessage, LoginRunner } from '../src/login.mjs';
-import { makeDeviceId, buildChangeEmailHeaders, findRebindToken, describeChangeEmailError } from '../src/rebind.mjs';
+import {
+  makeDeviceId,
+  buildChangeEmailHeaders,
+  findRebindToken,
+  describeChangeEmailError,
+  updateMagpieLoginEmail,
+} from '../src/rebind.mjs';
 import {
   parseMailboxesText,
   importMailboxes,
@@ -211,6 +223,24 @@ test('合并 lapsed / refused / 未添加 / refresh 失败状态（不依赖滞�
   assert.equal(by['refresh@example.com'].status, 'expired');
   // signin-alerts 里的 gone/usable 更新滞后于实际登录态，状态应以 logins.json 与 refresh 结果为准
   assert.equal(by['alert@example.com'].status, 'ok');
+});
+
+test('识别 Magpie 新版本的 user 后缀（邮箱 · accountId）', () => {
+  assert.equal(normalizeMagpieUser('TiffanyColeM68793h@outlook.com · 0774f469'), 'tiffanycolem68793h@outlook.com');
+  assert.equal(normalizeMagpieUser('plain@example.com'), 'plain@example.com');
+  assert.equal(normalizeMagpieUser(''), '');
+  const { accounts, extraCodexAccounts } = buildStatuses({
+    credentials: {
+      accounts: [{ email: 'TiffanyColeM68793h@outlook.com', emailLower: 'tiffanycolem68793h@outlook.com', lineNumber: 1 }],
+    },
+    logins: [{ agent: 'codex', user: 'tiffanycolem68793h@outlook.com · 0774f469', plan: 'plus' }],
+    alerts: {},
+    cliAccounts: [{ user: 'tiffanycolem68793h@outlook.com · 0774f469', plan: 'plus', windows: [] }],
+  });
+  assert.equal(accounts[0].status, 'ok');
+  assert.equal(accounts[0].inMagpie, true);
+  assert.equal(accounts[0].plan, 'plus');
+  assert.equal(extraCodexAccounts.length, 0);
 });
 
 test('从 JWT 令牌解析账号订阅到期时间', () => {
@@ -531,6 +561,11 @@ test('构建换绑邮箱请求头并检查 Magpie 令牌状态', () => {
         lapsed: 'expired',
         auth: { tokens: { access_token: fakeJwt } },
       },
+      {
+        agent: 'codex',
+        user: 'suffix@example.com · 0774f469',
+        auth: { tokens: { access_token: fakeJwt, account_id: 'acct-123' } },
+      },
     ]),
     'utf8',
   );
@@ -540,6 +575,12 @@ test('构建换绑邮箱请求头并检查 Magpie 令牌状态', () => {
   assert.equal(ok.accountId, 'acct-123');
   assert.equal(findRebindToken(cfg, 'lapsed@example.com').ok, false);
   assert.equal(findRebindToken(cfg, 'missing@example.com').ok, false);
+  const suffixed = findRebindToken(cfg, 'suffix@example.com');
+  assert.equal(suffixed.ok, true);
+  assert.equal(updateMagpieLoginEmail(cfg, 'suffix@example.com', 'renamed@example.com'), true);
+  const after = JSON.parse(fs.readFileSync(path.join(magpieDir, 'logins.json'), 'utf8'));
+  const renamed = after.find((e) => /renamed/i.test(e.user || ''));
+  assert.equal(renamed.user, 'renamed@example.com · 0774f469');
 });
 
 test('换绑接口错误区分 24 小时冷却与重新验证身份', () => {

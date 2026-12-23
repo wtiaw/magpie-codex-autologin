@@ -149,6 +149,15 @@ export function decodeJwtPayload(token) {
   }
 }
 
+// Magpie 新版本会把 codex 账号的 user 写成 "<email> · <accountId 前缀>"，
+// 匹配账号配置与登录记录时统一取邮箱部分再比较。
+export function normalizeMagpieUser(user) {
+  return String(user || '')
+    .trim()
+    .split(/\s+/)[0]
+    .toLowerCase();
+}
+
 export function subscriptionInfoFromLogin(entry) {
   const tokens = (entry && entry.auth && entry.auth.tokens) || {};
   for (const key of ['id_token', 'access_token']) {
@@ -169,11 +178,15 @@ export function subscriptionInfoFromLogin(entry) {
 export function buildStatuses({ credentials, logins, alerts, refreshFailed = new Map(), cliAccounts = [] }) {
   const loginMap = new Map();
   for (const e of logins) {
-    if (e && e.agent === 'codex' && e.user) loginMap.set(String(e.user).toLowerCase(), e);
+    if (e && e.agent === 'codex' && e.user) {
+      const key = normalizeMagpieUser(e.user);
+      if (key) loginMap.set(key, e);
+    }
   }
   const cliMap = new Map();
   for (const a of cliAccounts) {
-    if (a && a.user) cliMap.set(String(a.user).toLowerCase(), a);
+    const key = normalizeMagpieUser(a && a.user);
+    if (key) cliMap.set(key, a);
   }
   const accounts = credentials.accounts.map((acc) => {
     const emailLower = acc.emailLower;
@@ -213,8 +226,13 @@ export function buildStatuses({ credentials, logins, alerts, refreshFailed = new
 
   const credEmails = new Set(credentials.accounts.map((a) => a.emailLower));
   const extraCodexAccounts = logins
-    .filter((e) => e && e.agent === 'codex' && e.user && !credEmails.has(String(e.user).toLowerCase()))
-    .map((e) => ({ email: e.user, plan: e.plan || '', lapsed: Boolean(e.lapsed) }));
+    .filter((e) => e && e.agent === 'codex' && e.user && !credEmails.has(normalizeMagpieUser(e.user)))
+    .map((e) => ({
+      email: normalizeMagpieUser(e.user) || String(e.user),
+      rawUser: String(e.user),
+      plan: e.plan || '',
+      lapsed: Boolean(e.lapsed),
+    }));
 
   return { accounts, extraCodexAccounts };
 }
