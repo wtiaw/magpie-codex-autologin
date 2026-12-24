@@ -920,6 +920,56 @@ async function handleRequest(req, res) {
       }
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/api/mailboxes/read-code') {
+      const readCodeBusy = () => isUpdateActive() || state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy;
+      if (readCodeBusy()) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再读取验证码' });
+        return;
+      }
+      if (state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '正在读取或验证其他邮箱，请稍候' });
+        return;
+      }
+      const body = await readBody(req);
+      if (readCodeBusy()) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再读取验证码' });
+        return;
+      }
+      if (state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '正在读取或验证其他邮箱，请稍候' });
+        return;
+      }
+      const mailbox = findMailbox(cfg, body.email);
+      if (!mailbox) {
+        sendJson(res, 404, { error: '邮箱库中找不到该邮箱' });
+        return;
+      }
+      state.mailVerifyBusy = true;
+      const runner = new LoginRunner(cfg, {
+        log: (text, level) => addLog(text, level || 'info'),
+        onStep: () => {},
+        showBrowser: cfg.showBrowser,
+      });
+      try {
+        const result = await runner.readMailboxEntryCode(mailbox);
+        addLog(
+          `[${mailbox.email}] 邮件验证码读取完成（${result.code ? '已识别到验证码' : '暂未识别到验证码'}）`,
+          result.ok ? 'success' : 'warn',
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.error || '读取邮件验证码失败' });
+          return;
+        }
+        sendJson(res, 200, result);
+      } catch {
+        addLog(`[${mailbox.email}] 邮件验证码读取异常`, 'error');
+        sendJson(res, 500, { error: '读取邮件验证码失败' });
+      } finally {
+        await runner.close().catch(() => {});
+        state.mailVerifyBusy = false;
+      }
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/mailboxes/delete') {
       if (state.job.running || isUpdateActive()) {
         sendJson(res, 409, {
@@ -1156,6 +1206,57 @@ async function handleRequest(req, res) {
       } finally {
         state.mailVerifyBusy = false;
         await runner.close().catch(() => {});
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/accounts/read-code') {
+      const readCodeBusy = () => isUpdateActive() || state.autoCheck.running || state.job.running || state.rebindBusy || state.concurrencyBusy;
+      if (readCodeBusy()) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再读取验证码' });
+        return;
+      }
+      if (state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '正在读取或验证其他账号的邮箱，请稍候' });
+        return;
+      }
+      const body = await readBody(req);
+      if (readCodeBusy()) {
+        sendJson(res, 409, { error: '当前已有任务在进行中，请稍后再读取验证码' });
+        return;
+      }
+      if (state.mailVerifyBusy) {
+        sendJson(res, 409, { error: '正在读取或验证其他账号的邮箱，请稍候' });
+        return;
+      }
+      const creds = loadAccountsStore(cfg);
+      const acc = creds.accounts.find((a) => a.emailLower === String(body.email || '').toLowerCase());
+      if (!acc) {
+        sendJson(res, 404, { error: '账号配置中找不到该账号' });
+        return;
+      }
+      state.mailVerifyBusy = true;
+      const runner = new LoginRunner(cfg, {
+        log: (text, level) => addLog(text, level || 'info'),
+        onStep: () => {},
+        showBrowser: cfg.showBrowser,
+      });
+      try {
+        const result = await runner.readAccountMailCode(acc);
+        addLog(
+          `[${acc.email}] 邮件验证码读取完成（${result.code ? '已识别到验证码' : '暂未识别到验证码'}）`,
+          result.ok ? 'success' : 'warn',
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.error || '读取邮件验证码失败' });
+          return;
+        }
+        sendJson(res, 200, result);
+      } catch {
+        addLog(`[${acc.email}] 邮件验证码读取异常`, 'error');
+        sendJson(res, 500, { error: '读取邮件验证码失败' });
+      } finally {
+        await runner.close().catch(() => {});
+        state.mailVerifyBusy = false;
       }
       return;
     }

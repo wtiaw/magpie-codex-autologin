@@ -35,7 +35,7 @@ import {
   getLoginAccountId,
 } from '../src/magpie.mjs';
 import { parseSmsResponse } from '../src/sms.mjs';
-import { parseEmailCodeResponse } from '../src/email.mjs';
+import { parseEmailCodeResponse, stripHtml, summarizeMailMessages } from '../src/email.mjs';
 import { emailProvider } from '../src/mailbox.mjs';
 import { isRetryableLoginFailure, isAccountBannedMessage, LoginRunner } from '../src/login.mjs';
 import {
@@ -720,6 +720,35 @@ test('解析纯文本、HTML、JSON 和无消息响应', () => {
   assert.equal(emailProvider('user@googlemail.com'), 'gmail');
   assert.equal(emailProvider('user@icloud.com'), 'icloud');
   assert.equal(emailProvider('user@example.com'), 'other');
+});
+test('汇总最近邮件时优先 OpenAI 验证码并清理 HTML 摘要', () => {
+  const summary = summarizeMailMessages([
+    {
+      from: 'orders@example.com',
+      subject: 'Order confirmation',
+      receivedAt: '2026-12-24T10:00:00Z',
+      body: 'Your order number is 123456',
+    },
+    {
+      from: 'no-reply@openai.com',
+      subject: 'Your verification code',
+      receivedAt: '2026-12-24T09:00:00Z',
+      body: '<p>Your <b>OpenAI</b> verification code is <strong>482913</strong>.</p>',
+    },
+  ]);
+  assert.equal(summary.code, '482913');
+  assert.equal(summary.matchedMessage.subject, 'Your verification code');
+  assert.equal(summary.messages[1].snippet, 'Your OpenAI verification code is 482913 .');
+  assert.equal(stripHtml(summary.messages[1].snippet).includes('<'), false);
+});
+test('汇总邮件没有 OpenAI 邮件时回退到首个验证码并支持空数组', () => {
+  const fallback = summarizeMailMessages([
+    { from: 'shop@example.com', subject: 'Order', body: 'Order number 654321' },
+    { from: 'news@example.com', subject: 'Digest', body: 'No code here' },
+  ]);
+  assert.equal(fallback.code, '654321');
+  assert.equal(fallback.matchedMessage.from, 'shop@example.com');
+  assert.deepEqual(summarizeMailMessages([]), { code: '', matchedMessage: null, messages: [] });
 });
 
 console.log('GUI 账号配置测试');
@@ -1845,6 +1874,40 @@ testAsync('验证收信：非 Gmail 且无取件链接时给出提示', async ()
   });
   assert.equal(res.ok, false);
   assert.match(res.message, /暂不支持|验证码链接/);
+});
+testAsync('读取账号验证码：邮箱取件链接提取 HTML 验证码并处理暂无消息', async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url === '/empty') {
+      res.end('<p>暂无消息</p>');
+      return;
+    }
+    res.end('<div><b>OpenAI</b> verification code is <strong>482913</strong></div>');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  try {
+    const fake = { cfg: {}, browser: null, totpCtx: null };
+    const result = await LoginRunner.prototype.readAccountMailCode.call(fake, {
+      email: 'mail@example.com',
+      emailCodeUrl: `http://127.0.0.1:${port}/code`,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.code, '482913');
+    assert.equal(result.messages[0].snippet, 'OpenAI verification code is 482913');
+    assert.equal(result.messages[0].snippet.includes('<'), false);
+
+    const empty = await LoginRunner.prototype.readAccountMailCode.call(fake, {
+      email: 'mail@example.com',
+      emailCodeUrl: `http://127.0.0.1:${port}/empty`,
+    });
+    assert.equal(empty.ok, true);
+    assert.equal(empty.code, '');
+    assert.equal(empty.message, '邮箱取件接口返回暂无新邮件');
+    assert.equal(empty.messages[0].subject, '暂无新邮件');
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
 });
 for (const run of asyncTests) await run();
 

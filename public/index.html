@@ -143,13 +143,14 @@
         </div>
       </section>
 
-      <section class="card mailboxes-card">
+      <section class="card mailboxes-card" id="mailboxesCard">
         <div class="card-head">
-          <div>
+          <div class="mailboxes-head-toggle" id="mailboxesHeadToggle" role="button" tabindex="0" aria-expanded="true" aria-controls="mailboxes">
             <h2>邮箱库</h2>
             <p class="card-sub" id="mailboxesSub">用于换绑邮箱与自动读取验证码（账号----密码----clientid----刷新令牌；iCloud 密码填 App 专用密码）</p>
           </div>
           <div class="head-actions">
+            <button id="btnToggleMailboxes" class="btn btn-secondary btn-sm" type="button" aria-expanded="true" aria-controls="mailboxes">收起 ▴</button>
             <button id="btnAddMailbox" class="btn btn-primary btn-sm" type="button">
               <span class="btn-icon">＋</span> 粘贴添加邮箱
             </button>
@@ -357,6 +358,21 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary" id="confirmCancel">取消</button>
           <button type="button" class="btn btn-danger" id="confirmOk">移除</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="mailCodeModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="mailCodeTitle">
+      <div class="modal modal-md">
+        <div class="modal-head">
+          <h3 id="mailCodeTitle">查看邮件验证码</h3>
+          <button type="button" class="icon-btn" id="mailCodeClose" aria-label="关闭">✕</button>
+        </div>
+        <div id="mailCodeMeta" class="form-hint"></div>
+        <div id="mailCodeBody" class="mail-code-body"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="mailCodeRefresh">重新读取</button>
+          <button type="button" class="btn btn-primary" id="mailCodeDone">关闭</button>
         </div>
       </div>
     </div>

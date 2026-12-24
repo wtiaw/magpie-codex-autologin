@@ -21,6 +21,15 @@
   let rebindWatchActive = false;
   const mailChecks = new Set();
   const mailboxChecks = new Set();
+  const MAILBOXES_COLLAPSED_KEY = 'magpie_mailboxes_collapsed';
+  let mailboxesCollapsed = false;
+  try {
+    mailboxesCollapsed = localStorage.getItem(MAILBOXES_COLLAPSED_KEY) === '1';
+  } catch {
+    // ignore
+  }
+  let mailCodeContext = { kind: 'mailbox', email: '', loading: false };
+  let mailCodeRequestToken = 0;
 
   function escapeHtml(v) {
     return String(v == null ? '' : v)
@@ -197,6 +206,7 @@
     const btnLabel = isJobRunning ? (isActive ? '登录中…' : '等待中…') : needsLogin ? '重新登录' : '重新登录';
     const loginTitle = acc.autoReloginSkipped ? ' title="手动重新登录（将解除自动重登跳过标记）"' : '';
     const isCheckingMail = mailChecks.has(acc.email);
+    const isMailVerifyBusy = Boolean(data && data.mailVerifyBusy);
     return `
       <div class="account ${isActive ? 'active' : ''}" data-email="${escapeHtml(acc.email)}">
         <div class="acc-main">
@@ -219,6 +229,7 @@
           <button type="button" class="${btnCls}" data-login="${escapeHtml(acc.email)}"${loginTitle} ${isBusy ? 'disabled' : ''}>${btnLabel}</button>
           <button type="button" class="btn btn-sm" data-concurrency="${escapeHtml(acc.email)}" ${isBusy || isConcurrencyBusy || !acc.inMagpie ? 'disabled' : ''} title="${acc.inMagpie ? '设置该账号在 Magpie 中的并发上限' : '请先将该账号添加到 magpie'}">设置并发</button>
           <button type="button" class="btn btn-sm" data-mailcheck="${escapeHtml(acc.email)}" ${isBusy || isCheckingMail ? 'disabled' : ''} title="验证当前邮箱登录/取件接口和收件箱是否可访问">${isCheckingMail ? '验证中…' : '验证收信'}</button>
+          <button type="button" class="btn btn-sm" data-account-code="${escapeHtml(acc.email)}" ${isBusy || isCheckingMail || isMailVerifyBusy ? 'disabled' : ''} title="查看该账号邮箱最近收到的邮件与验证码">查看验证码</button>
           <button type="button" class="btn btn-sm" data-rebind="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''} title="将 OpenAI 账号绑定邮箱更换为你的个人邮箱">换绑邮箱</button>
           <button type="button" class="btn btn-sm" data-edit="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>编辑</button>
           <button type="button" class="btn btn-remove btn-sm" data-delete="${escapeHtml(acc.email)}" ${isBusy ? 'disabled' : ''}>移除</button>
@@ -247,6 +258,7 @@
       setHtmlIfChanged(el, '<div class="empty">还没有邮箱，点击右上角「粘贴添加邮箱」。</div>');
       return;
     }
+    const isMailVerifyBusy = Boolean(data && data.mailVerifyBusy);
     const html = list
       .map((m) => {
         const providerLabel =
@@ -276,6 +288,7 @@
             </div>
             <div class="mailbox-actions">
               <button type="button" class="btn btn-sm" data-mailbox-verify="${escapeHtml(m.email)}" ${busy || checking ? 'disabled' : ''}>${checking ? '验证中…' : '验证收信'}</button>
+              <button type="button" class="btn btn-sm" data-mailbox-code="${escapeHtml(m.email)}" ${busy || checking || isMailVerifyBusy ? 'disabled' : ''} title="查看该邮箱最近收到的邮件与验证码">查看验证码</button>
               <button type="button" class="btn btn-sm btn-remove" data-mailbox-delete="${escapeHtml(m.email)}" ${busy ? 'disabled' : ''}>移除</button>
             </div>
           </div>`;
@@ -1618,6 +1631,181 @@
     return res;
   }
 
+  function applyMailboxesCollapsed() {
+    const card = $('mailboxesCard');
+    const btn = $('btnToggleMailboxes');
+    const headToggle = $('mailboxesHeadToggle');
+    if (card) card.classList.toggle('collapsed', mailboxesCollapsed);
+    if (btn) {
+      btn.textContent = mailboxesCollapsed ? '展开 ▾' : '收起 ▴';
+      btn.setAttribute('aria-expanded', mailboxesCollapsed ? 'false' : 'true');
+    }
+    if (headToggle) {
+      headToggle.setAttribute('aria-expanded', mailboxesCollapsed ? 'false' : 'true');
+    }
+  }
+
+  function toggleMailboxesCollapsed() {
+    mailboxesCollapsed = !mailboxesCollapsed;
+    try {
+      localStorage.setItem(MAILBOXES_COLLAPSED_KEY, mailboxesCollapsed ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    applyMailboxesCollapsed();
+  }
+
+  async function copyCode(code) {
+    const text = String(code || '').trim();
+    if (!text) return;
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        // fallback below
+      }
+    }
+    if (!copied) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        ta.remove();
+      }
+    }
+    if (copied) {
+      toast(`已复制验证码 ${text}`, 'ok');
+    } else {
+      toast('复制失败，请手动选中验证码复制', 'bad');
+    }
+  }
+
+  function fmtMailTime(raw) {
+    if (!raw) return '';
+    return fmtReset(raw) || String(raw);
+  }
+
+  function openMailCodeModal(kind, email) {
+    const normalizedKind = kind === 'account' ? 'account' : 'mailbox';
+    const targetEmail = String(email || '').trim();
+    if (!targetEmail) return;
+    mailCodeContext = { kind: normalizedKind, email: targetEmail, loading: false };
+    const sourceLabel = normalizedKind === 'account' ? '账号邮箱' : '邮箱库';
+    $('mailCodeMeta').innerHTML = `${sourceLabel}：<strong>${escapeHtml(targetEmail)}</strong>`;
+    $('mailCodeModal').classList.remove('hidden');
+    fetchMailCode();
+  }
+
+  function closeMailCodeModal() {
+    mailCodeRequestToken += 1;
+    mailCodeContext.loading = false;
+    $('mailCodeModal').classList.add('hidden');
+    $('mailCodeRefresh').disabled = false;
+    $('mailCodeBody').innerHTML = '';
+  }
+
+  async function fetchMailCode() {
+    if (!mailCodeContext.email) return;
+    const token = ++mailCodeRequestToken;
+    mailCodeContext.loading = true;
+    const refreshBtn = $('mailCodeRefresh');
+    const bodyEl = $('mailCodeBody');
+    refreshBtn.disabled = true;
+    bodyEl.innerHTML =
+      '<div class="mail-code-loading">' +
+      '<span class="mail-code-spinner" aria-hidden="true"></span>' +
+      '<span>正在读取最近邮件并识别验证码…</span>' +
+      '</div>';
+
+    const endpoint = mailCodeContext.kind === 'account' ? '/api/accounts/read-code' : '/api/mailboxes/read-code';
+    try {
+      const res = await api(endpoint, 'POST', { email: mailCodeContext.email });
+      if (token !== mailCodeRequestToken) return;
+
+      const sourceLabel = mailCodeContext.kind === 'account' ? '账号邮箱' : '邮箱库';
+      const providerPart = res.provider ? ` · ${escapeHtml(res.provider)}` : '';
+      $('mailCodeMeta').innerHTML = `${sourceLabel}：<strong>${escapeHtml(res.email || mailCodeContext.email)}</strong>${providerPart}`;
+
+      let heroHtml = '';
+      if (res.code) {
+        const matched = res.matchedMessage || {};
+        const matchedTime = fmtMailTime(matched.receivedAt);
+        const metaParts = [
+          matched.subject ? `主题：${escapeHtml(matched.subject)}` : '',
+          matched.from ? `发件人：${escapeHtml(matched.from)}` : '',
+          matchedTime ? `时间：${escapeHtml(matchedTime)}` : '',
+        ].filter(Boolean);
+        heroHtml = `
+          <div class="mail-code-hero">
+            <div class="mail-code-hero-top">
+              <div class="mail-code-value">${escapeHtml(res.code)}</div>
+              <button type="button" class="btn btn-primary btn-sm" data-copy-code="${escapeHtml(res.code)}">复制验证码</button>
+            </div>
+            ${metaParts.length ? `<div class="mail-code-hero-meta">${metaParts.join(' · ')}</div>` : ''}
+            ${res.message ? `<div class="mail-code-hero-meta">${escapeHtml(res.message)}</div>` : ''}
+          </div>`;
+      } else {
+        heroHtml = `
+          <div class="mail-code-hero empty">
+            <div class="mail-code-empty-title">暂未识别到 6 位验证码</div>
+            ${res.message ? `<div class="mail-code-hero-meta">${escapeHtml(res.message)}</div>` : ''}
+          </div>`;
+      }
+
+      let listHtml = '';
+      if (Array.isArray(res.messages) && res.messages.length) {
+        const itemsHtml = res.messages
+          .map((m) => {
+            const timeStr = fmtMailTime(m.receivedAt);
+            const badges = [
+              m.isOpenAI ? '<span class="badge badge-green">OpenAI</span>' : '',
+              m.code
+                ? `<button type="button" class="badge badge-blue badge-copy" data-copy-code="${escapeHtml(m.code)}" title="点击复制验证码 ${escapeHtml(m.code)}">验证码 ${escapeHtml(m.code)}</button>`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('');
+            return `
+              <div class="mail-code-item">
+                <div class="mail-code-item-head">
+                  <div class="mail-code-item-subject">${escapeHtml(m.subject || '(无主题)')}</div>
+                  ${badges ? `<div class="mail-code-item-badges">${badges}</div>` : ''}
+                </div>
+                <div class="mail-code-item-meta">
+                  <span>${escapeHtml(m.from || '未知发件人')}</span>
+                  ${timeStr ? `<span>${escapeHtml(timeStr)}</span>` : ''}
+                </div>
+                ${m.snippet ? `<div class="mail-code-snippet">${escapeHtml(m.snippet)}</div>` : ''}
+              </div>`;
+          })
+          .join('');
+        listHtml = `<div class="mail-code-list">${itemsHtml}</div>`;
+      }
+
+      bodyEl.innerHTML = heroHtml + listHtml;
+    } catch (e) {
+      if (token !== mailCodeRequestToken) return;
+      bodyEl.innerHTML = `<div class="form-error">${escapeHtml((e && e.message) || '读取邮件验证码失败')}</div>`;
+    } finally {
+      if (token === mailCodeRequestToken) {
+        mailCodeContext.loading = false;
+        refreshBtn.disabled = false;
+      }
+    }
+  }
+
   function openMailboxModal() {
     $('mailboxPaste').value = '';
     $('mailboxPasteError').classList.add('hidden');
@@ -1778,6 +1966,19 @@
     $('btnPasteAccounts').addEventListener('click', () => {
       if (!$('btnPasteAccounts').disabled) openAccountPasteModal();
     });
+    $('btnToggleMailboxes').addEventListener('click', toggleMailboxesCollapsed);
+    const mailboxesHeadToggle = $('mailboxesHeadToggle');
+    if (mailboxesHeadToggle) {
+      mailboxesHeadToggle.addEventListener('click', toggleMailboxesCollapsed);
+      mailboxesHeadToggle.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          toggleMailboxesCollapsed();
+        }
+      });
+    }
+    applyMailboxesCollapsed();
+
     $('btnAddMailbox').addEventListener('click', () => {
       if (!$('btnAddMailbox').disabled) openMailboxModal();
     });
@@ -1788,11 +1989,29 @@
         verifyLibraryMailbox(verifyBtn.getAttribute('data-mailbox-verify'));
         return;
       }
+      const codeBtn = ev.target.closest('[data-mailbox-code]');
+      if (codeBtn) {
+        if (codeBtn.disabled) return;
+        openMailCodeModal('mailbox', codeBtn.getAttribute('data-mailbox-code'));
+        return;
+      }
       const delBtn = ev.target.closest('[data-mailbox-delete]');
       if (delBtn) {
         if (delBtn.disabled) return;
         askDeleteMailbox(delBtn.getAttribute('data-mailbox-delete'));
       }
+    });
+
+    $('mailCodeClose').addEventListener('click', closeMailCodeModal);
+    $('mailCodeDone').addEventListener('click', closeMailCodeModal);
+    $('mailCodeRefresh').addEventListener('click', fetchMailCode);
+    $('mailCodeModal').addEventListener('click', (ev) => {
+      if (ev.target === $('mailCodeModal')) closeMailCodeModal();
+    });
+    $('mailCodeBody').addEventListener('click', (ev) => {
+      const copyBtn = ev.target.closest('[data-copy-code]');
+      if (!copyBtn) return;
+      copyCode(copyBtn.getAttribute('data-copy-code'));
     });
 
     $('mailboxModalClose').addEventListener('click', closeMailboxModal);
@@ -1844,6 +2063,12 @@
         const target = ev.target.closest('[data-mailcheck]');
         if (target.disabled) return;
         verifyMailbox(target.getAttribute('data-mailcheck'), target);
+        return;
+      }
+      if (ev.target.closest('[data-account-code]')) {
+        const target = ev.target.closest('[data-account-code]');
+        if (target.disabled) return;
+        openMailCodeModal('account', target.getAttribute('data-account-code'));
         return;
       }
       if (ev.target.closest('[data-delete]')) {
@@ -1941,6 +2166,7 @@
       else if (!$('rebindModal').classList.contains('hidden')) closeRebindModal();
       else if (!$('mailboxModal').classList.contains('hidden')) closeMailboxModal();
       else if (!$('accountPasteModal').classList.contains('hidden')) closeAccountPasteModal();
+      else if (!$('mailCodeModal').classList.contains('hidden')) closeMailCodeModal();
     });
 
     $('btnCancel').addEventListener('click', async () => {

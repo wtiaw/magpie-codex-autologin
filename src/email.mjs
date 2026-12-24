@@ -25,7 +25,7 @@ function extractCodeFromText(text) {
   return all.length ? all[all.length - 1] : '';
 }
 
-function stripHtml(text) {
+export function stripHtml(text) {
   return String(text || '')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -36,6 +36,37 @@ function stripHtml(text) {
     .replace(/&gt;/gi, '>')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function summarizeMailMessages(rawMessages = []) {
+  const source = Array.isArray(rawMessages) ? rawMessages.slice(0, 10) : [];
+  const messages = source.map((message) => {
+    const m = message && typeof message === 'object' ? message : {};
+    const from = String(m.from || '').trim().slice(0, 120);
+    const subject = String(m.subject || '').trim().slice(0, 180);
+    const receivedAt = String(m.receivedAt || '').trim();
+    const snippet = stripHtml(m.preview || m.text || m.body || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    const searchable = `${subject}\n${m.preview || ''}\n${m.text || m.body || ''}`;
+    const isOpenAI = /openai|chatgpt|codex|verify|verification|验证码/i.test(`${from} ${subject} ${snippet}`);
+    const code = parseEmailCodeResponse(searchable).code || '';
+    return { from, subject, receivedAt, snippet, code, isOpenAI };
+  });
+  const matched = messages.find((message) => message.isOpenAI && message.code) || messages.find((message) => message.code);
+  return {
+    code: matched ? matched.code : '',
+    matchedMessage: matched
+      ? {
+          from: matched.from,
+          subject: matched.subject,
+          receivedAt: matched.receivedAt,
+          snippet: matched.snippet,
+        }
+      : null,
+    messages,
+  };
 }
 
 export function parseEmailCodeResponse(text) {

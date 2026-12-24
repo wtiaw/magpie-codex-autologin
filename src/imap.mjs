@@ -446,6 +446,33 @@ export async function getImapFingerprint(cfg, mailbox) {
   }
 }
 
+export async function fetchImapMessages(cfg, mailbox, { top = 8 } = {}) {
+  const limit = Math.max(1, Math.min(20, Number(top) || 8));
+  try {
+    const messages = await withImap(cfg, mailbox, async ({ cmd }) => {
+      const uids = await searchUids(cmd);
+      const recent = uids.slice(-limit).reverse();
+      const out = [];
+      for (const uid of recent) {
+        const msg = await fetchMessage(cmd, uid).catch(() => null);
+        if (msg) {
+          out.push({
+            uid,
+            subject: msg.subject,
+            from: msg.from,
+            receivedAt: msg.date || '',
+            text: msg.bodyText || '',
+          });
+        }
+      }
+      return out;
+    });
+    return { ok: true, messages };
+  } catch (e) {
+    return { ok: false, error: String(e.message || e) };
+  }
+}
+
 export async function pollImapCode(
   cfg,
   mailbox,

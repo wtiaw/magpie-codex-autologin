@@ -6,11 +6,23 @@ import { PROJECT_ROOT, sleep } from './config.mjs';
 import { cleanupDuplicateLogins, findActiveCodexLogin, startAddCodex } from './magpie.mjs';
 import { TotpService } from './totp.mjs';
 import { fetchSmsText, pollSmsCode } from './sms.mjs';
-import { fetchEmailCodeText, pollEmailCode, parseEmailCodeResponse } from './email.mjs';
+import {
+  fetchEmailCodeText,
+  pollEmailCode,
+  parseEmailCodeResponse,
+  stripHtml,
+  summarizeMailMessages,
+} from './email.mjs';
 import { autoReadMailboxCode, emailProvider, checkGmailAccess } from './mailbox.mjs';
 import { findMailbox, mailboxProvider } from './mailboxes.mjs';
-import { hasOutlookOAuth, getOutlookFingerprint, pollOutlookCode, verifyOutlookMailbox } from './outlook.mjs';
-import { getImapFingerprint, pollImapCode, verifyImapMailbox } from './imap.mjs';
+import {
+  hasOutlookOAuth,
+  getOutlookFingerprint,
+  pollOutlookCode,
+  verifyOutlookMailbox,
+  fetchOutlookMessages,
+} from './outlook.mjs';
+import { getImapFingerprint, pollImapCode, verifyImapMailbox, fetchImapMessages } from './imap.mjs';
 
 const CALLBACK_RE = /^http:\/\/localhost:1455\/auth\/callback/i;
 
@@ -506,6 +518,186 @@ export class LoginRunner {
       userAgent: this.isHeadless ? this.loginUserAgent : '',
       timeoutMs,
     });
+  }
+
+  async readMailboxEntryCode(mailbox) {
+    const email = mailbox.email;
+    const provider = mailboxProvider(email, mailbox);
+    if (provider === 'outlook') {
+      if (!hasOutlookOAuth(mailbox)) {
+        return {
+          ok: false,
+          email,
+          error: 'Outlook/Hotmail 邮箱需要填写 clientid 和刷新令牌才能读取邮件验证码',
+        };
+      }
+      const res = await fetchOutlookMessages(this.cfg, mailbox, { top: 8 });
+      if (!res.ok) return { ok: false, email, error: res.error || 'Outlook 读取邮件失败' };
+      const summary = summarizeMailMessages(res.messages);
+      return {
+        ok: true,
+        email,
+        provider: 'outlook',
+        ...summary,
+        message: summary.code
+          ? `已识别最新验证码（共读取最近 ${summary.messages.length} 封邮件）`
+          : `最近 ${summary.messages.length} 封邮件中暂未识别到 6 位验证码`,
+      };
+    }
+    if (provider === 'icloud') {
+      if (!mailbox.password) {
+        return { ok: false, email, error: 'iCloud 邮箱密码为空（需填写 Apple ID 的 App 专用密码）' };
+      }
+      const res = await fetchImapMessages(this.cfg, mailbox, { top: 8 });
+      if (!res.ok) return { ok: false, email, error: res.error || 'iCloud 读取邮件失败' };
+      const summary = summarizeMailMessages(res.messages);
+      return {
+        ok: true,
+        email,
+        provider: 'icloud',
+        ...summary,
+        message: summary.code
+          ? `已识别最新验证码（共读取最近 ${summary.messages.length} 封邮件）`
+          : `最近 ${summary.messages.length} 封邮件中暂未识别到 6 位验证码`,
+      };
+    }
+    if (provider === 'gmail') {
+      if (!mailbox.password) return { ok: false, email, error: 'Gmail 邮箱密码为空，无法读取验证码' };
+      try {
+        const code = await this.autoReadMailboxEntryCode(mailbox, { timeoutMs: 45000 });
+        return {
+          ok: true,
+          email,
+          provider: 'gmail',
+          code,
+          matchedMessage: code
+            ? { from: 'Gmail', subject: 'OpenAI 验证码邮件', receivedAt: '', snippet: '' }
+            : null,
+          messages: [],
+          message: code ? '已从 Gmail 读取到最新 OpenAI 验证码' : '已登录 Gmail，暂未找到 OpenAI 验证码',
+        };
+      } catch (e) {
+        if (/未在最近邮件中找到.*验证码/.test(String(e.message || e))) {
+          return {
+            ok: true,
+            email,
+            provider: 'gmail',
+            code: '',
+            matchedMessage: null,
+            messages: [],
+            message: '已登录 Gmail，最近 24 小时邮件中暂未找到 OpenAI 验证码',
+          };
+        }
+        return { ok: false, email, error: String(e.message || e) };
+      }
+    }
+    return {
+      ok: false,
+      email,
+      error: '暂不支持自动读取该邮箱类型的验证码，请使用 Outlook OAuth / iCloud IMAP / Gmail',
+    };
+  }
+
+  async readAccountMailCode(account) {
+    const email = account.email;
+    if (account.emailCodeUrl) {
+      let text;
+      try {
+        text = await fetchEmailCodeText(account.emailCodeUrl);
+      } catch (firstError) {
+        try {
+          const context = this.totpCtx || (this.browser ? await this.getTotpContext() : null);
+          if (!context?.request) throw firstError;
+          text = await fetchEmailCodeText(account.emailCodeUrl, { requestContext: context.request });
+        } catch (e) {
+          return { ok: false, email, error: String(e.message || e) };
+        }
+      }
+      const parsed = parseEmailCodeResponse(text);
+      const snippet = stripHtml(text).slice(0, 200);
+      return {
+        ok: true,
+        email,
+        provider: 'link',
+        code: parsed.code || '',
+        matchedMessage: parsed.code
+          ? { from: '邮箱取件接口', subject: '最新取件返回', receivedAt: '', snippet }
+          : null,
+        messages: snippet
+          ? [
+              {
+                from: '邮箱取件接口',
+                subject: parsed.empty ? '暂无新邮件' : '最新取件内容',
+                receivedAt: '',
+                snippet,
+                code: parsed.code || '',
+                isOpenAI: true,
+              },
+            ]
+          : [],
+        message: parsed.code
+          ? '已从邮箱取件链接读取到验证码'
+          : parsed.empty
+            ? '邮箱取件接口返回暂无新邮件'
+            : '已读取邮箱取件接口，暂未识别到 6 位验证码',
+      };
+    }
+
+    let mailbox = findMailbox(this.cfg, email);
+    if (!mailbox && account.emailPassword && emailProvider(email) === 'icloud') {
+      mailbox = {
+        email,
+        emailLower: email.toLowerCase(),
+        password: account.emailPassword,
+        clientId: '',
+        refreshToken: '',
+      };
+    }
+    const mailboxProv = mailbox ? mailboxProvider(mailbox.email, mailbox) : '';
+    if (mailbox && (mailboxProv === 'outlook' || mailboxProv === 'icloud')) {
+      return this.readMailboxEntryCode(mailbox);
+    }
+    if (emailProvider(email) === 'gmail' || mailboxProv === 'gmail') {
+      const mailPassword = (mailbox && mailbox.password) || account.emailPassword || account.password || '';
+      if (!mailPassword) {
+        return { ok: false, email, error: 'Gmail 邮箱密码为空，无法读取验证码' };
+      }
+      try {
+        const code = await this.autoReadMailboxEntryCode(
+          { email, emailLower: email.toLowerCase(), password: mailPassword, clientId: '', refreshToken: '' },
+          { timeoutMs: 45000 },
+        );
+        return {
+          ok: true,
+          email,
+          provider: 'gmail',
+          code,
+          matchedMessage: code
+            ? { from: 'Gmail', subject: 'OpenAI 验证码邮件', receivedAt: '', snippet: '' }
+            : null,
+          messages: [],
+          message: code ? '已从 Gmail 读取到最新 OpenAI 验证码' : '已登录 Gmail，暂未找到 OpenAI 验证码',
+        };
+      } catch (e) {
+        if (/未在最近邮件中找到.*验证码/.test(String(e.message || e))) {
+          return {
+            ok: true,
+            email,
+            provider: 'gmail',
+            code: '',
+            matchedMessage: null,
+            messages: [],
+            message: '已登录 Gmail，最近 24 小时邮件中暂未找到 OpenAI 验证码',
+          };
+        }
+        return { ok: false, email, error: String(e.message || e) };
+      }
+    }
+    return {
+      ok: false,
+      email,
+      error: '请配置 iCloud Apple ID 的 App 专用密码、Outlook OAuth，或账号邮箱验证码链接后再读取验证码',
+    };
   }
 
   waitForEmailCode(email, timeoutMs, reason = '') {
